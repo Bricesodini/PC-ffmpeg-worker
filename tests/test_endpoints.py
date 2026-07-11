@@ -63,7 +63,11 @@ def test_path_endpoints(client, main_mod, tmp_path: Path, endpoint: str, media_t
         output_path.write_bytes(b"out-bytes")
         return b"out-bytes"
 
+    def fake_sprite_strip_image(ffmpeg, video_path, output_path, **kwargs):
+        output_path.write_bytes(b"out-bytes")
+
     main_mod._run_ffmpeg = fake_run_ffmpeg  # type: ignore[assignment]
+    main_mod._sprite_strip_image = fake_sprite_strip_image  # type: ignore[assignment]
 
     r = client.post(endpoint, json={"file_path": str(video)})
     assert r.status_code == 200
@@ -77,6 +81,25 @@ def test_path_endpoint_rejects_outside_root(client, tmp_path: Path):
 
     r = client.post("/thumb/path?seek=1&max_width=320&max_height=180", json={"file_path": str(outside)})
     assert r.status_code == 403
+
+
+def test_legacy_scrub_uses_shared_logic(client, main_mod, tmp_path: Path):
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"fake-video")
+
+    def fake_probe_bytes(ffprobe, video_path):
+        return {"format": {"duration": "5.0"}, "streams": []}
+
+    def fake_sprite_strip_image(ffmpeg, video_path, output_path, **kwargs):
+        output_path.write_bytes(b"scrub-bytes")
+
+    main_mod._probe_bytes = fake_probe_bytes  # type: ignore[assignment]
+    main_mod._sprite_strip_image = fake_sprite_strip_image  # type: ignore[assignment]
+
+    r = client.post("/scrub?frame_count=10&tile_width=320&tile_height=180&fmt=webp", content=video.read_bytes())
+    assert r.status_code == 200
+    assert r.headers["content-type"].startswith("image/webp")
+    assert r.content == b"scrub-bytes"
 
 
 def test_request_json_accepts_cp1252(main_mod):

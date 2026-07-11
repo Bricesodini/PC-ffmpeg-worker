@@ -272,6 +272,39 @@ def _sprite_strip_image(
         raise HTTPException(500, result.stderr.decode("utf-8", "ignore")[:500])
 
 
+def _generate_scrub_image(
+    ffmpeg: str,
+    ffprobe: str,
+    video_path: Path,
+    output_path: Path,
+    *,
+    duration: float | None,
+    frame_count: int,
+    tile_width: int,
+    tile_height: int,
+    quality: int,
+    fmt: str,
+) -> bytes:
+    image_fmt = _normalize_image_fmt(fmt)
+    total_duration = duration
+    if total_duration is None:
+        payload = _probe_bytes(ffprobe, video_path)
+        total_duration = _duration_from_probe(payload) or float(frame_count)
+
+    _sprite_strip_image(
+        ffmpeg,
+        video_path,
+        output_path,
+        duration=total_duration,
+        n_frames=frame_count,
+        tile_width=tile_width,
+        tile_height=tile_height,
+        fmt=image_fmt,
+        quality=quality,
+    )
+    return output_path.read_bytes()
+
+
 def _luminance_sample(ffmpeg: str, video_path: Path, *, seek: float) -> float:
     cmd = [
         ffmpeg,
@@ -391,23 +424,19 @@ async def scrub(
         tmp_out = Path(tmpdir) / f"scrub{_image_suffix(image_fmt)}"
         tmp_in.write_bytes(video_bytes)
 
-        total_duration = duration
-        if total_duration is None:
-            payload = _probe_bytes(ffprobe, tmp_in)
-            total_duration = _duration_from_probe(payload) or float(frame_count)
-
-        _sprite_strip_image(
+        data = _generate_scrub_image(
             ffmpeg,
+            ffprobe,
             tmp_in,
             tmp_out,
-            duration=total_duration,
-            n_frames=frame_count,
+            duration=duration,
+            frame_count=frame_count,
             tile_width=tile_width,
             tile_height=tile_height,
-            fmt=image_fmt,
             quality=quality,
+            fmt=image_fmt,
         )
-        return Response(content=tmp_out.read_bytes(), media_type=_image_media_type(image_fmt))
+        return Response(content=data, media_type=_image_media_type(image_fmt))
 
 
 # ─── Path-based endpoints (NAS → PC en SMB, 0 bytes transférés) ──────────
@@ -518,36 +547,24 @@ async def generate_scrub_path(
     if not Path(file_path).exists():
         raise HTTPException(404, f"fichier introuvable: {file_path}")
 
-    n = max(1, frame_count)
-    interval = duration / n
-    out_ext = "webp" if fmt == "webp" else "jpg"
+    ffprobe = _ffprobe()
+    image_fmt = _normalize_image_fmt(fmt)
 
     with tempfile.TemporaryDirectory() as tmpdir:
-        tmp_out = Path(tmpdir) / f"scrub.{out_ext}"
-        codec_args: list[str] = (
-            ["-c:v", "libwebp", "-lossless", "0"] if fmt == "webp" else ["-q:v", str(_quality_to_q(quality))]
-        )
-        cmd = [
+        tmp_out = Path(tmpdir) / f"scrub{_image_suffix(image_fmt)}"
+        data = _generate_scrub_image(
             ffmpeg,
-            "-y",
-            "-loglevel",
-            "error",
-            "-i",
-            file_path,
-            "-vf",
-            (
-                f"fps=1/{interval:.4f},"
-                f"scale={tile_width}:{tile_height}:force_original_aspect_ratio=decrease,"
-                f"pad={tile_width}:{tile_height}:(ow-iw)/2:(oh-ih)/2,"
-                f"tile={n}x1"
-            ),
-            "-frames:v",
-            "1",
-            *codec_args,
-            str(tmp_out),
-        ]
-        data = _run_ffmpeg(cmd, tmp_out)
-    media_type = "image/webp" if fmt == "webp" else "image/jpeg"
+            ffprobe,
+            Path(file_path),
+            tmp_out,
+            duration=duration,
+            frame_count=frame_count,
+            tile_width=tile_width,
+            tile_height=tile_height,
+            quality=quality,
+            fmt=image_fmt,
+        )
+    media_type = _image_media_type(image_fmt)
     return Response(content=data, media_type=media_type)
 
 
