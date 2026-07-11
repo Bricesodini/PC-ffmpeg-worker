@@ -3,7 +3,7 @@ param(
     [string]$TaskName = "OpenReviewWorker",
     [int]$Port = 8098,
     [int]$PollIntervalSec = 8,
-    [int]$StartupGraceSec = 30,
+    [int]$StartupGraceSec = 5,
     [string]$LogFile = (Join-Path $PSScriptRoot "logs\watchdog.log")
 )
 
@@ -40,17 +40,6 @@ function Get-WorkerPid {
 }
 
 function Start-Worker {
-    $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
-    if ($task) {
-        try {
-            Start-ScheduledTask -TaskName $TaskName -ErrorAction Stop | Out-Null
-            return "task"
-        }
-        catch {
-            return "task-busy"
-        }
-    }
-
     Start-Process -FilePath $WorkerBat -WorkingDirectory $WorkerDir -WindowStyle Hidden
     return "direct"
 }
@@ -58,6 +47,11 @@ function Start-Worker {
 Write-Log "watchdog start worker_dir=$WorkerDir port=$Port task=$TaskName"
 $unhealthyCount = 0
 $graceUntil = (Get-Date).AddSeconds($StartupGraceSec)
+
+if (-not (Test-WorkerHealthy)) {
+    $mode = Start-Worker
+    Write-Log "initial start requested mode=$mode"
+}
 
 while ($true) {
     $healthy = Test-WorkerHealthy

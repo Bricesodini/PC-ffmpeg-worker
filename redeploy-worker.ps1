@@ -49,9 +49,9 @@ function Stop-WorkerNow {
 
     Stop-OpenReviewProcesses
 
-    $pid = Get-WorkerPid
-    if ($pid) {
-        try { taskkill /F /PID $pid | Out-Null } catch {}
+    $workerPid = Get-WorkerPid
+    if ($workerPid) {
+        try { taskkill /F /PID $workerPid | Out-Null } catch {}
     }
 
     $deadline = (Get-Date).AddSeconds(20)

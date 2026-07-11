@@ -70,7 +70,7 @@ if ($IsAdmin) {
 
     $Trigger = New-ScheduledTaskTrigger -AtLogOn
     $WorkerSettings = New-ScheduledTaskSettingsSet -RestartCount 5 -RestartInterval (New-TimeSpan -Minutes 1) -StartWhenAvailable
-    $WatchdogSettings = New-ScheduledTaskSettingsSet -RestartCount 999 -RestartInterval (New-TimeSpan -Seconds 30) -StartWhenAvailable
+    $WatchdogSettings = New-ScheduledTaskSettingsSet -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -StartWhenAvailable
     $Principal = New-ScheduledTaskPrincipal -UserId $CurrentUser -LogonType Interactive -RunLevel Highest
 
     try {
@@ -106,15 +106,15 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$WatchdogScript"
 }
 
 if (-not (Test-WorkerHealthy)) {
-    if ($IsAdmin) {
-        Start-ScheduledTask -TaskName $WatchdogTaskName -ErrorAction SilentlyContinue
-        Start-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    $watchdogTask = Get-ScheduledTask -TaskName $WatchdogTaskName -ErrorAction SilentlyContinue
+    if ($watchdogTask) {
+        try { Start-ScheduledTask -TaskName $WatchdogTaskName -ErrorAction Stop | Out-Null } catch {}
     }
     else {
         Start-Process -FilePath "powershell.exe" -ArgumentList @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $WatchdogScript) -WorkingDirectory $WorkerDir -WindowStyle Hidden
     }
 
-    Start-Sleep -Seconds 5
+    Start-Sleep -Seconds 15
 }
 
 Invoke-RestMethod "http://127.0.0.1:8098/health" | ConvertTo-Json -Compress
