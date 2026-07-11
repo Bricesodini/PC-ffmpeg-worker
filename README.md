@@ -89,3 +89,4 @@ pytest -q
 - Les endpoints `/thumb/path`, `/poster/path` et `/scrub/path` ne chargent pas la vidéo en mémoire côté NAS.
 - `ALLOWED_ROOTS` protège contre les chemins hors partage autorisé.
 - Les logs sont en format ligne unique: `method path status duration_ms client`.
+- `GET /health` expose aussi `allowed_roots` et `allow_all_paths`.

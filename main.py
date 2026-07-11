@@ -31,6 +31,11 @@ from fastapi.responses import Response
 
 logger = logging.getLogger("openreview.ffmpeg.worker")
 
+PORT = 8098
+WORKER_NAME = "openreview-ffmpeg-worker"
+WORKER_VERSION = 2
+FFMPEG_HINT_DIR = Path(os.environ.get("FFMPEG_DIR", r"C:\ffmpeg\bin"))
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -46,12 +51,12 @@ async def lifespan(app: FastAPI):
     yield
 
 
-app = FastAPI(title="OpenReview ffmpeg worker", lifespan=lifespan)
-
-PORT = 8098
-WORKER_NAME = "openreview-ffmpeg-worker"
-WORKER_VERSION = 2
-FFMPEG_HINT_DIR = Path(os.environ.get("FFMPEG_DIR", r"C:\ffmpeg\bin"))
+app = FastAPI(
+    title="OpenReview ffmpeg worker",
+    description="Worker FFmpeg pour OpenReview avec endpoints bytes-based et path-based.",
+    version=str(WORKER_VERSION),
+    lifespan=lifespan,
+)
 
 
 def _tool_candidates(name: str) -> list[str]:
@@ -379,6 +384,8 @@ def _health_payload() -> dict[str, Any]:
         "ffprobe": _tool_path_or_not_found("ffprobe"),
         "worker": WORKER_NAME,
         "version": WORKER_VERSION,
+        "allowed_roots": ALLOWED_ROOTS,
+        "allow_all_paths": ALLOW_ALL_PATHS,
     }
 
 

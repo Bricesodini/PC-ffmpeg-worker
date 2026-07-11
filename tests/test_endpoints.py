@@ -40,6 +40,8 @@ def test_health(client):
     assert payload["ok"] is True
     assert payload["worker"] == "openreview-ffmpeg-worker"
     assert payload["version"] == 2
+    assert payload["allowed_roots"]
+    assert payload["allow_all_paths"] is False
 
 
 def test_path_allowlist(main_mod, tmp_path: Path):
