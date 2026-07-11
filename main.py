@@ -1,0 +1,608 @@
+"""
+OpenReview ffmpeg worker V2.
+
+Endpoints:
+    GET /health
+    GET /probe
+    POST /probe
+    POST /thumb
+    POST /poster
+    POST /scrub
+    POST /luminance
+    POST /sprite
+"""
+
+from __future__ import annotations
+
+import os
+import json
+import shutil
+import statistics
+import subprocess
+import tempfile
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.responses import Response
+
+app = FastAPI(title="OpenReview ffmpeg worker")
+
+PORT = 8098
+WORKER_NAME = "openreview-ffmpeg-worker"
+WORKER_VERSION = 2
+FFMPEG_HINT_DIR = Path(os.environ.get("FFMPEG_DIR", r"C:\ffmpeg\bin"))
+
+
+def _tool_candidates(name: str) -> list[str]:
+    candidates: list[str] = []
+    path = shutil.which(name)
+    if path:
+        candidates.append(path)
+
+    if name in {"ffmpeg", "ffprobe"}:
+        candidates.append(str(FFMPEG_HINT_DIR / f"{name}.exe"))
+
+    return candidates
+
+
+def _tool_path(name: str) -> str:
+    for candidate in _tool_candidates(name):
+        if candidate and Path(candidate).exists():
+            return str(Path(candidate))
+    raise HTTPException(503, f"{name} introuvable sur ce PC")
+
+
+def _tool_path_or_not_found(name: str) -> str:
+    try:
+        return _tool_path(name)
+    except HTTPException:
+        return "not found"
+
+
+def _ffmpeg() -> str:
+    return _tool_path("ffmpeg")
+
+
+def _ffprobe() -> str:
+    return _tool_path("ffprobe")
+
+
+def _read_body(request: Request) -> bytes:
+    try:
+        return request._body  # type: ignore[attr-defined]
+    except AttributeError:
+        return b""
+
+
+ALLOWED_ROOTS = [
+    p.strip() for p in os.environ.get("ALLOWED_ROOTS", "").split(";") if p.strip()
+]
+
+
+def _is_path_allowed(file_path: str) -> bool:
+    """Vérifie que le path est dans un root autorisé (anti-traversal)."""
+    if not ALLOWED_ROOTS:
+        return True
+    p = file_path.replace("/", os.sep)
+    try:
+        p_norm_resolved = os.path.normcase(os.path.abspath(os.path.normpath(p)))
+        for root in ALLOWED_ROOTS:
+            root_norm_resolved = os.path.normcase(os.path.abspath(os.path.normpath(root)))
+            if p_norm_resolved == root_norm_resolved or p_norm_resolved.startswith(root_norm_resolved + os.sep):
+                return True
+    except (ValueError, OSError):
+        pass
+    return False
+
+
+async def _video_bytes(request: Request) -> bytes:
+    data = await request.body()
+    if not data:
+        raise HTTPException(400, "Corps de requete vide")
+    return data
+
+
+async def _request_json(request: Request) -> dict[str, Any]:
+    raw = await request.body()
+    if not raw:
+        raise HTTPException(400, "Corps de requete vide")
+
+    last_exc: Exception | None = None
+    for encoding in ("utf-8", "utf-8-sig", "cp1252", "latin-1"):
+        try:
+            payload = json.loads(raw.decode(encoding))
+            if isinstance(payload, dict):
+                return payload
+            raise HTTPException(400, "JSON invalide: objet attendu")
+        except UnicodeDecodeError as exc:
+            last_exc = exc
+        except json.JSONDecodeError as exc:
+            last_exc = exc
+
+    raise HTTPException(400, f"JSON invalide: {last_exc}")
+
+
+def _run(cmd: list[str]) -> subprocess.CompletedProcess[bytes]:
+    return subprocess.run(cmd, capture_output=True)
+
+
+def _probe_bytes(ffprobe: str, video_path: Path) -> dict[str, Any]:
+    cmd = [
+        ffprobe,
+        "-v",
+        "error",
+        "-show_format",
+        "-show_streams",
+        "-print_format",
+        "json",
+        str(video_path),
+    ]
+    result = _run(cmd)
+    if result.returncode != 0:
+        raise HTTPException(500, result.stderr.decode("utf-8", "ignore")[:500])
+    try:
+        payload = json.loads(result.stdout.decode("utf-8", "ignore"))
+    except json.JSONDecodeError as exc:
+        raise HTTPException(500, f"ffprobe json invalide: {exc}") from exc
+    return payload
+
+
+def _duration_from_probe(probe: dict[str, Any]) -> float | None:
+    fmt = probe.get("format") or {}
+    duration = fmt.get("duration")
+    try:
+        return float(duration)
+    except (TypeError, ValueError):
+        return None
+
+
+def _first_video_stream(probe: dict[str, Any]) -> dict[str, Any] | None:
+    for stream in probe.get("streams") or []:
+        if stream.get("codec_type") == "video":
+            return stream
+    return None
+
+
+def _frame_jpeg(
+    ffmpeg: str,
+    video_path: Path,
+    output_path: Path,
+    *,
+    seek: float,
+    width: int,
+    height: int,
+    quality: int,
+) -> None:
+    vf = (
+        f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
+        f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2"
+    )
+    cmd = [
+        ffmpeg,
+        "-y",
+        "-loglevel",
+        "error",
+        "-ss",
+        f"{seek:.3f}",
+        "-i",
+        str(video_path),
+        "-frames:v",
+        "1",
+        "-vf",
+        vf,
+        "-q:v",
+        str(quality),
+        str(output_path),
+    ]
+    result = _run(cmd)
+    if result.returncode != 0 or not output_path.exists():
+        raise HTTPException(500, result.stderr.decode("utf-8", "ignore")[:500])
+
+
+def _normalize_image_fmt(fmt: str) -> str:
+    value = fmt.lower()
+    if value == "jpeg":
+        value = "jpg"
+    if value not in {"webp", "jpg"}:
+        raise HTTPException(422, "Format invalide: webp, jpg ou jpeg")
+    return value
+
+
+def _image_media_type(fmt: str) -> str:
+    return "image/webp" if fmt == "webp" else "image/jpeg"
+
+
+def _image_suffix(fmt: str) -> str:
+    return ".webp" if fmt == "webp" else ".jpg"
+
+
+def _codec_args(fmt: str, quality: int) -> list[str]:
+    if fmt == "webp":
+        return ["-c:v", "libwebp", "-lossless", "0", "-q:v", str(max(0, min(100, quality)))]
+    return ["-q:v", str(max(2, min(31, quality)))]
+
+
+def _quality_to_q(quality: int) -> int:
+    return max(2, min(31, quality))
+
+
+def _run_ffmpeg(cmd: list[str], output_path: Path) -> bytes:
+    result = _run(cmd)
+    if result.returncode != 0 or not output_path.exists():
+        raise HTTPException(500, result.stderr.decode("utf-8", "ignore")[:500])
+    return output_path.read_bytes()
+
+
+def _sprite_strip_image(
+    ffmpeg: str,
+    video_path: Path,
+    output_path: Path,
+    *,
+    duration: float,
+    n_frames: int,
+    tile_width: int,
+    tile_height: int,
+    fmt: str,
+    quality: int,
+) -> None:
+    n = max(1, n_frames)
+    interval = max(duration / n, 0.1)
+    cmd = [
+        ffmpeg,
+        "-y",
+        "-loglevel",
+        "error",
+        "-i",
+        str(video_path),
+        "-vf",
+        (
+            f"fps=1/{interval:.4f},"
+            f"scale={tile_width}:{tile_height}:force_original_aspect_ratio=decrease,"
+            f"pad={tile_width}:{tile_height}:(ow-iw)/2:(oh-ih)/2,"
+            f"tile={n}x1"
+        ),
+        "-frames:v",
+        "1",
+        *_codec_args(fmt, quality),
+        str(output_path),
+    ]
+    result = _run(cmd)
+    if result.returncode != 0 or not output_path.exists():
+        raise HTTPException(500, result.stderr.decode("utf-8", "ignore")[:500])
+
+
+def _luminance_sample(ffmpeg: str, video_path: Path, *, seek: float) -> float:
+    cmd = [
+        ffmpeg,
+        "-y",
+        "-loglevel",
+        "error",
+        "-ss",
+        f"{seek:.3f}",
+        "-i",
+        str(video_path),
+        "-frames:v",
+        "1",
+        "-vf",
+        "scale=64:64:force_original_aspect_ratio=decrease,pad=64:64:(ow-iw)/2:(oh-ih)/2,format=gray",
+        "-f",
+        "rawvideo",
+        "pipe:1",
+    ]
+    result = _run(cmd)
+    if result.returncode != 0 or not result.stdout:
+        raise HTTPException(500, result.stderr.decode("utf-8", "ignore")[:500])
+    values = list(result.stdout)
+    return round(statistics.fmean(values) / 255.0, 4)
+
+
+def _health_payload() -> dict[str, Any]:
+    return {
+        "ok": True,
+        "ffmpeg": _tool_path_or_not_found("ffmpeg"),
+        "ffprobe": _tool_path_or_not_found("ffprobe"),
+        "worker": WORKER_NAME,
+        "version": WORKER_VERSION,
+    }
+
+
+@app.get("/health")
+def health() -> dict[str, Any]:
+    return _health_payload()
+
+
+@app.api_route("/probe", methods=["GET", "POST"])
+async def probe(request: Request) -> dict[str, Any]:
+    if request.method == "GET":
+        return {
+            "ok": True,
+            "worker": WORKER_NAME,
+            "version": WORKER_VERSION,
+            "endpoint": "probe",
+        }
+
+    ffprobe = _ffprobe()
+    video_bytes = await _video_bytes(request)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_in = Path(tmpdir) / "input.video"
+        tmp_in.write_bytes(video_bytes)
+        payload = _probe_bytes(ffprobe, tmp_in)
+
+    stream = _first_video_stream(payload)
+    return {
+        "ok": True,
+        "worker": WORKER_NAME,
+        "version": WORKER_VERSION,
+        "duration": _duration_from_probe(payload),
+        "streams": payload.get("streams", []),
+        "format": payload.get("format", {}),
+        "video": stream,
+    }
+
+
+@app.post("/thumb")
+async def thumb(
+    request: Request,
+    seek: float = Query(1.0, description="Position en secondes pour l'extraction"),
+) -> Response:
+    ffmpeg = _ffmpeg()
+    video_bytes = await _video_bytes(request)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_in = Path(tmpdir) / "input.video"
+        tmp_out = Path(tmpdir) / "thumb.jpg"
+        tmp_in.write_bytes(video_bytes)
+        _frame_jpeg(ffmpeg, tmp_in, tmp_out, seek=seek, width=320, height=180, quality=3)
+        return Response(content=tmp_out.read_bytes(), media_type="image/jpeg")
+
+
+@app.post("/poster")
+async def poster(
+    request: Request,
+    seek: float = Query(2.0, description="Position en secondes pour l'extraction"),
+) -> Response:
+    ffmpeg = _ffmpeg()
+    video_bytes = await _video_bytes(request)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_in = Path(tmpdir) / "input.video"
+        tmp_out = Path(tmpdir) / "poster.jpg"
+        tmp_in.write_bytes(video_bytes)
+        _frame_jpeg(ffmpeg, tmp_in, tmp_out, seek=seek, width=1280, height=720, quality=4)
+        return Response(content=tmp_out.read_bytes(), media_type="image/jpeg")
+
+
+@app.post("/scrub")
+async def scrub(
+    request: Request,
+    duration: float | None = Query(None, description="Duree totale de la video en secondes"),
+    frame_count: int = Query(10, ge=1, le=200, description="Nombre de frames dans le scrub"),
+    tile_width: int = Query(320, ge=1, description="Largeur d'une tuile"),
+    tile_height: int = Query(180, ge=1, description="Hauteur d'une tuile"),
+    quality: int = Query(50, ge=0, le=100, description="Qualite d'encodage"),
+    fmt: str = Query("webp", pattern=r"^(webp|jpg|jpeg)$", description="Format de sortie"),
+) -> Response:
+    ffmpeg = _ffmpeg()
+    ffprobe = _ffprobe()
+    video_bytes = await _video_bytes(request)
+    image_fmt = _normalize_image_fmt(fmt)
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_in = Path(tmpdir) / "input.video"
+        tmp_out = Path(tmpdir) / f"scrub{_image_suffix(image_fmt)}"
+        tmp_in.write_bytes(video_bytes)
+
+        total_duration = duration
+        if total_duration is None:
+            payload = _probe_bytes(ffprobe, tmp_in)
+            total_duration = _duration_from_probe(payload) or float(frame_count)
+
+        _sprite_strip_image(
+            ffmpeg,
+            tmp_in,
+            tmp_out,
+            duration=total_duration,
+            n_frames=frame_count,
+            tile_width=tile_width,
+            tile_height=tile_height,
+            fmt=image_fmt,
+            quality=quality,
+        )
+        return Response(content=tmp_out.read_bytes(), media_type=_image_media_type(image_fmt))
+
+
+# ─── Path-based endpoints (NAS → PC en SMB, 0 bytes transférés) ──────────
+
+
+@app.post("/thumb/path")
+async def generate_thumb_path(
+    request: Request,
+    seek: float = Query(1.0, description="Position en secondes pour l'extraction"),
+    max_width: int = Query(320, ge=1, le=4096),
+    max_height: int = Query(180, ge=1, le=4096),
+    quality: int = Query(70, ge=1, le=100),
+) -> Response:
+    """Génère un thumbnail à partir d'un file_path (SMB/mount)."""
+    ffmpeg = _ffmpeg()
+    body = await _request_json(request)
+    file_path = body.get("file_path")
+    if not file_path:
+        raise HTTPException(400, "file_path manquant dans le body")
+    if not _is_path_allowed(file_path):
+        raise HTTPException(403, f"file_path non autorisé: {file_path}")
+    if not Path(file_path).exists():
+        raise HTTPException(404, f"fichier introuvable: {file_path}")
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_out = Path(tmpdir) / "thumb.jpg"
+        cmd = [
+            ffmpeg,
+            "-y",
+            "-loglevel",
+            "error",
+            "-ss",
+            f"{seek:.3f}",
+            "-i",
+            file_path,
+            "-frames:v",
+            "1",
+            "-vf",
+            f"scale={max_width}:{max_height}:force_original_aspect_ratio=decrease",
+            "-q:v",
+            str(_quality_to_q(quality)),
+            str(tmp_out),
+        ]
+        data = _run_ffmpeg(cmd, tmp_out)
+    return Response(content=data, media_type="image/jpeg")
+
+
+@app.post("/poster/path")
+async def generate_poster_path(
+    request: Request,
+    seek: float = Query(1.0),
+    max_width: int = Query(1280, ge=1, le=4096),
+    max_height: int = Query(720, ge=1, le=4096),
+    quality: int = Query(85, ge=1, le=100),
+) -> Response:
+    """Génère un poster 1280×720 à partir d'un file_path."""
+    ffmpeg = _ffmpeg()
+    body = await _request_json(request)
+    file_path = body.get("file_path")
+    if not file_path:
+        raise HTTPException(400, "file_path manquant dans le body")
+    if not _is_path_allowed(file_path):
+        raise HTTPException(403, f"file_path non autorisé: {file_path}")
+    if not Path(file_path).exists():
+        raise HTTPException(404, f"fichier introuvable: {file_path}")
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_out = Path(tmpdir) / "poster.jpg"
+        cmd = [
+            ffmpeg,
+            "-y",
+            "-loglevel",
+            "error",
+            "-ss",
+            f"{seek:.3f}",
+            "-i",
+            file_path,
+            "-frames:v",
+            "1",
+            "-vf",
+            f"scale={max_width}:{max_height}:force_original_aspect_ratio=decrease",
+            "-q:v",
+            str(_quality_to_q(quality)),
+            str(tmp_out),
+        ]
+        data = _run_ffmpeg(cmd, tmp_out)
+    return Response(content=data, media_type="image/jpeg")
+
+
+@app.post("/scrub/path")
+async def generate_scrub_path(
+    request: Request,
+    duration: float = Query(..., gt=0),
+    frame_count: int = Query(10, ge=1, le=200),
+    tile_width: int = Query(320, ge=16, le=1024),
+    tile_height: int = Query(180, ge=16, le=1024),
+    quality: int = Query(50, ge=1, le=100),
+    fmt: str = Query("webp", pattern=r"^(webp|jpg|jpeg)$"),
+) -> Response:
+    """Génère un scrub strip (10 frames) à partir d'un file_path."""
+    ffmpeg = _ffmpeg()
+    body = await _request_json(request)
+    file_path = body.get("file_path")
+    if not file_path:
+        raise HTTPException(400, "file_path manquant dans le body")
+    if not _is_path_allowed(file_path):
+        raise HTTPException(403, f"file_path non autorisé: {file_path}")
+    if not Path(file_path).exists():
+        raise HTTPException(404, f"fichier introuvable: {file_path}")
+
+    n = max(1, frame_count)
+    interval = duration / n
+    out_ext = "webp" if fmt == "webp" else "jpg"
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_out = Path(tmpdir) / f"scrub.{out_ext}"
+        codec_args: list[str] = (
+            ["-c:v", "libwebp", "-lossless", "0"] if fmt == "webp" else ["-q:v", str(_quality_to_q(quality))]
+        )
+        cmd = [
+            ffmpeg,
+            "-y",
+            "-loglevel",
+            "error",
+            "-i",
+            file_path,
+            "-vf",
+            (
+                f"fps=1/{interval:.4f},"
+                f"scale={tile_width}:{tile_height}:force_original_aspect_ratio=decrease,"
+                f"pad={tile_width}:{tile_height}:(ow-iw)/2:(oh-ih)/2,"
+                f"tile={n}x1"
+            ),
+            "-frames:v",
+            "1",
+            *codec_args,
+            str(tmp_out),
+        ]
+        data = _run_ffmpeg(cmd, tmp_out)
+    media_type = "image/webp" if fmt == "webp" else "image/jpeg"
+    return Response(content=data, media_type=media_type)
+
+
+@app.post("/luminance")
+async def luminance(
+    request: Request,
+    seek: float = Query(0.0, description="Position en secondes pour l'estimation"),
+) -> dict[str, Any]:
+    ffmpeg = _ffmpeg()
+    video_bytes = await _video_bytes(request)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_in = Path(tmpdir) / "input.video"
+        tmp_in.write_bytes(video_bytes)
+        value = _luminance_sample(ffmpeg, tmp_in, seek=seek)
+    return {"ok": True, "worker": WORKER_NAME, "version": WORKER_VERSION, "luminance": value}
+
+
+@app.post("/sprite")
+async def sprite(
+    request: Request,
+    duration: float | None = Query(None, description="Duree totale de la video en secondes"),
+    n_frames: int = Query(10, ge=1, le=200, description="Nombre de frames dans le sprite"),
+) -> Response:
+    ffmpeg = _ffmpeg()
+    ffprobe = _ffprobe()
+    video_bytes = await _video_bytes(request)
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_in = Path(tmpdir) / "input.video"
+        tmp_out = Path(tmpdir) / "sprite.jpg"
+        tmp_in.write_bytes(video_bytes)
+
+        total_duration = duration
+        if total_duration is None:
+            payload = _probe_bytes(ffprobe, tmp_in)
+            total_duration = _duration_from_probe(payload) or float(n_frames)
+
+        _sprite_strip_image(
+            ffmpeg,
+            tmp_in,
+            tmp_out,
+            duration=total_duration,
+            n_frames=n_frames,
+            tile_width=320,
+            tile_height=180,
+            fmt="jpg",
+            quality=5,
+        )
+        return Response(content=tmp_out.read_bytes(), media_type="image/jpeg")
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    print(f"Demarrage du worker ffmpeg sur http://0.0.0.0:{PORT}")
+    print(f"ffmpeg : {_tool_path_or_not_found('ffmpeg')}")
+    print(f"ffprobe: {_tool_path_or_not_found('ffprobe')}")
+    uvicorn.run("main:app", host="0.0.0.0", port=PORT, reload=False)

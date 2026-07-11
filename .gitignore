@@ -1,0 +1,37 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+
+# Virtualenv
+.venv/
+venv/
+env/
+
+# Logs / runtime
+logs/
+*.log
+*.pid
+
+# Test artefacts
+/test_thumb.jpg
+/test_scrub.webp
+
+# Environment / secrets
+.env
+.env.*
+*.secret
+*.key
+*.pem
+*.p12
+*.pfx
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Git / build
+.git/
