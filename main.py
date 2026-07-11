@@ -14,19 +14,39 @@ Endpoints:
 
 from __future__ import annotations
 
+import logging
 import os
 import json
 import shutil
 import statistics
 import subprocess
 import tempfile
+from contextlib import asynccontextmanager
 from pathlib import Path
+from time import perf_counter
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import Response
 
-app = FastAPI(title="OpenReview ffmpeg worker")
+logger = logging.getLogger("openreview.ffmpeg.worker")
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    logger.info(
+        "startup worker=%s version=%s ffmpeg=%s ffprobe=%s allowed_roots=%s allow_all_paths=%s",
+        WORKER_NAME,
+        WORKER_VERSION,
+        _tool_path_or_not_found("ffmpeg"),
+        _tool_path_or_not_found("ffprobe"),
+        ALLOWED_ROOTS if ALLOWED_ROOTS else [],
+        ALLOW_ALL_PATHS,
+    )
+    yield
+
+
+app = FastAPI(title="OpenReview ffmpeg worker", lifespan=lifespan)
 
 PORT = 8098
 WORKER_NAME = "openreview-ffmpeg-worker"
@@ -95,6 +115,27 @@ def _is_path_allowed(file_path: str) -> bool:
     except (ValueError, OSError):
         pass
     return False
+
+
+@app.middleware("http")
+async def _request_logging_middleware(request: Request, call_next):
+    started = perf_counter()
+    status_code = 500
+    try:
+        response = await call_next(request)
+        status_code = response.status_code
+        return response
+    finally:
+        client = request.client.host if request.client else "-"
+        elapsed_ms = (perf_counter() - started) * 1000.0
+        logger.info(
+            "request method=%s path=%s status=%s duration_ms=%.1f client=%s",
+            request.method,
+            request.url.path,
+            status_code,
+            elapsed_ms,
+            client,
+        )
 
 
 async def _video_bytes(request: Request) -> bytes:
