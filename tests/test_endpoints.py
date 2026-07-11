@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 def main_mod(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     monkeypatch.setenv("ALLOWED_ROOTS", str(tmp_path))
     monkeypatch.setenv("FFMPEG_DIR", str(tmp_path))
+    monkeypatch.delenv("ALLOW_ALL_PATHS", raising=False)
 
     root = Path(__file__).resolve().parents[1]
     if str(root) not in sys.path:
@@ -81,6 +82,19 @@ def test_path_endpoint_rejects_outside_root(client, tmp_path: Path):
 
     r = client.post("/thumb/path?seek=1&max_width=320&max_height=180", json={"file_path": str(outside)})
     assert r.status_code == 403
+
+
+def test_path_endpoints_disabled_without_roots(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    monkeypatch.delenv("ALLOWED_ROOTS", raising=False)
+    monkeypatch.delenv("ALLOW_ALL_PATHS", raising=False)
+    monkeypatch.setenv("FFMPEG_DIR", str(tmp_path))
+
+    root = Path(__file__).resolve().parents[1]
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+    mod = importlib.reload(sys.modules["main"]) if "main" in sys.modules else importlib.import_module("main")
+
+    assert mod._is_path_allowed(r"\\server\share\video.mp4") is False
 
 
 def test_legacy_scrub_uses_shared_logic(client, main_mod, tmp_path: Path):

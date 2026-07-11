@@ -43,7 +43,12 @@ Plusieurs roots :
 $env:ALLOWED_ROOTS="\\nas1\share1;\\nas2\share2"
 ```
 
-Si `ALLOWED_ROOTS` est vide, le worker accepte tout en mode dev.
+Par défaut, si `ALLOWED_ROOTS` est vide, les endpoints `/path` sont refusés.
+Pour un mode dev explicite :
+
+```powershell
+$env:ALLOW_ALL_PATHS="1"
+```
 
 ### FFMPEG_DIR
 

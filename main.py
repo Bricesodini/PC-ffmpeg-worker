@@ -78,12 +78,13 @@ def _read_body(request: Request) -> bytes:
 ALLOWED_ROOTS = [
     p.strip() for p in os.environ.get("ALLOWED_ROOTS", "").split(";") if p.strip()
 ]
+ALLOW_ALL_PATHS = os.environ.get("ALLOW_ALL_PATHS", "").strip().lower() in {"1", "true", "yes", "on"}
 
 
 def _is_path_allowed(file_path: str) -> bool:
     """Vérifie que le path est dans un root autorisé (anti-traversal)."""
     if not ALLOWED_ROOTS:
-        return True
+        return ALLOW_ALL_PATHS
     p = file_path.replace("/", os.sep)
     try:
         p_norm_resolved = os.path.normcase(os.path.abspath(os.path.normpath(p)))
@@ -623,5 +624,8 @@ if __name__ == "__main__":
     print(f"ffmpeg : {_tool_path_or_not_found('ffmpeg')}")
     print(f"ffprobe: {_tool_path_or_not_found('ffprobe')}")
     if not ALLOWED_ROOTS:
-        print("WARNING: ALLOWED_ROOTS est vide (mode dev: tout est autorise)")
+        if ALLOW_ALL_PATHS:
+            print("WARNING: ALLOWED_ROOTS est vide (mode dev: tout est autorise)")
+        else:
+            print("WARNING: ALLOWED_ROOTS est vide (paths SMB desactivees; definir ALLOWED_ROOTS ou ALLOW_ALL_PATHS=1)")
     uvicorn.run("main:app", host="0.0.0.0", port=PORT, reload=False)
