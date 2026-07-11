@@ -23,6 +23,16 @@ cd C:\openreview-worker
 .\install-worker.ps1
 ```
 
+Le script installe :
+- `OpenReviewWorker` (worker)
+- `OpenReviewWorkerWatchdog` (watchdog)
+
+Redéploiement autonome :
+
+```powershell
+.\redeploy-worker.ps1
+```
+
 Le worker écoute sur `http://127.0.0.1:8098`.
 
 ## Configuration
@@ -90,3 +100,4 @@ pytest -q
 - `ALLOWED_ROOTS` protège contre les chemins hors partage autorisé.
 - Les logs sont en format ligne unique: `method path status duration_ms client`.
 - `GET /health` expose aussi `allowed_roots` et `allow_all_paths`.
+- `redeploy-worker.ps1` stoppe le worker et le watchdog avant de refaire le déploiement.

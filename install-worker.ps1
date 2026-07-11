@@ -2,6 +2,7 @@ $ErrorActionPreference = "Stop"
 
 $WorkerDir = $PSScriptRoot
 $TaskName = "OpenReviewWorker"
+$WatchdogTaskName = "OpenReviewWorkerWatchdog"
 $LogDir = Join-Path $WorkerDir "logs"
 $VenvPython = Join-Path $WorkerDir ".venv\Scripts\python.exe"
 $Requirements = Join-Path $WorkerDir "requirements.txt"
@@ -50,11 +51,13 @@ function Test-WorkerHealthy {
     }
 }
 
-$Action = New-ScheduledTaskAction -Execute (Join-Path $WorkerDir "start.bat")
+$CurrentUser = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+$WorkerAction = New-ScheduledTaskAction -Execute (Join-Path $WorkerDir "start.bat")
+$WatchdogScript = Join-Path $WorkerDir "watchdog-worker.ps1"
+$WatchdogAction = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$WatchdogScript`""
 $StartupDir = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Startup"
 $RunKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
 $FirewallRuleName = "OpenReview ffmpeg worker 8098"
-$CurrentUser = [Security.Principal.WindowsIdentity]::GetCurrent().Name
 
 if ($IsAdmin) {
     try {
@@ -66,15 +69,20 @@ if ($IsAdmin) {
     }
 
     $Trigger = New-ScheduledTaskTrigger -AtLogOn
-    $Settings = New-ScheduledTaskSettingsSet -RestartCount 5 -RestartInterval (New-TimeSpan -Minutes 1) -StartWhenAvailable
+    $WorkerSettings = New-ScheduledTaskSettingsSet -RestartCount 5 -RestartInterval (New-TimeSpan -Minutes 1) -StartWhenAvailable
+    $WatchdogSettings = New-ScheduledTaskSettingsSet -RestartCount 999 -RestartInterval (New-TimeSpan -Seconds 30) -StartWhenAvailable
     $Principal = New-ScheduledTaskPrincipal -UserId $CurrentUser -LogonType Interactive -RunLevel Highest
 
     try {
         if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
             Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction Stop
         }
+        if (Get-ScheduledTask -TaskName $WatchdogTaskName -ErrorAction SilentlyContinue) {
+            Unregister-ScheduledTask -TaskName $WatchdogTaskName -Confirm:$false -ErrorAction Stop
+        }
 
-        Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $Trigger -Settings $Settings -Principal $Principal -ErrorAction Stop | Out-Null
+        Register-ScheduledTask -TaskName $TaskName -Action $WorkerAction -Trigger $Trigger -Settings $WorkerSettings -Principal $Principal -ErrorAction Stop | Out-Null
+        Register-ScheduledTask -TaskName $WatchdogTaskName -Action $WatchdogAction -Trigger $Trigger -Settings $WatchdogSettings -Principal $Principal -ErrorAction Stop | Out-Null
     }
     catch {
         $IsAdmin = $false
@@ -82,31 +90,31 @@ if ($IsAdmin) {
 }
 
 if (-not $IsAdmin) {
-    $StartupDir = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Startup"
     if (-not (Test-Path $StartupDir)) {
         New-Item -ItemType Directory -Path $StartupDir -Force | Out-Null
     }
 
-    $StartupScript = Join-Path $StartupDir "OpenReviewWorker.bat"
+    $StartupScript = Join-Path $StartupDir "OpenReviewWorkerWatchdog.bat"
     $StartupContent = @"
 @echo off
-call "$WorkerDir\start.bat"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$WatchdogScript"
 "@
     Set-Content -Path $StartupScript -Value $StartupContent -Encoding ASCII
 
     New-Item -Path $RunKey -Force | Out-Null
-    Set-ItemProperty -Path $RunKey -Name "OpenReviewWorker" -Value "`"$WorkerDir\start.bat`"" | Out-Null
+    Set-ItemProperty -Path $RunKey -Name "OpenReviewWorkerWatchdog" -Value "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$WatchdogScript`"" | Out-Null
 }
 
 if (-not (Test-WorkerHealthy)) {
     if ($IsAdmin) {
-        Start-ScheduledTask -TaskName $TaskName -ErrorAction Stop
+        Start-ScheduledTask -TaskName $WatchdogTaskName -ErrorAction SilentlyContinue
+        Start-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
     }
     else {
-        Start-Process -FilePath $VenvPython -ArgumentList @("-m", "uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8098") -WorkingDirectory $WorkerDir -WindowStyle Hidden
+        Start-Process -FilePath "powershell.exe" -ArgumentList @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $WatchdogScript) -WorkingDirectory $WorkerDir -WindowStyle Hidden
     }
 
-    Start-Sleep -Seconds 3
+    Start-Sleep -Seconds 5
 }
 
 Invoke-RestMethod "http://127.0.0.1:8098/health" | ConvertTo-Json -Compress
