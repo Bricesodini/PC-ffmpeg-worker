@@ -27,6 +27,8 @@ logs/
 *.p12
 *.pfx
 
+docs/SESSION.md
+
 # OS / editor
 .DS_Store
 Thumbs.db
