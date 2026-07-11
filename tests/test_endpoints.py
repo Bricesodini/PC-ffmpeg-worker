@@ -52,6 +52,14 @@ def test_path_allowlist(main_mod, tmp_path: Path):
     assert main_mod._is_path_allowed(str(tmp_path.parent / "outside.mp4")) is False
 
 
+def test_path_allowlist_supports_unc_paths(main_mod):
+    main_mod.ALLOWED_ROOTS = [r"\\bricesodini\Video_editing\Review", r"\\bricesodini\Video_editing\Films DEF"]
+
+    assert main_mod._is_path_allowed(r"\\bricesodini\Video_editing\Review\Safari\video.mp4") is True
+    assert main_mod._is_path_allowed(r"\\bricesodini\Video_editing\Films DEF\Annonay c'est vous\test.mp4") is True
+    assert main_mod._is_path_allowed(r"\\bricesodini\Video_editing\ReviewX\video.mp4") is False
+
+
 @pytest.mark.parametrize("endpoint,media_type", [
     ("/thumb/path?seek=1&max_width=320&max_height=180", "image/jpeg"),
     ("/poster/path?seek=1&max_width=1280&max_height=720", "image/jpeg"),

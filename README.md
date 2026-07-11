@@ -54,6 +54,7 @@ $env:ALLOWED_ROOTS="\\nas1\share1;\\nas2\share2"
 ```
 
 Par défaut, si `ALLOWED_ROOTS` est vide, les endpoints `/path` sont refusés.
+Les roots UNC sont comparés sans `abspath()` côté worker.
 Pour un mode dev explicite :
 
 ```powershell

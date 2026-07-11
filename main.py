@@ -106,16 +106,21 @@ ALLOWED_ROOTS = [
 ALLOW_ALL_PATHS = os.environ.get("ALLOW_ALL_PATHS", "").strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _normalize_path_for_compare(path: str) -> str:
+    value = os.path.normcase(os.path.normpath(path.replace("/", os.sep)))
+    return value.rstrip("\\/")
+
+
 def _is_path_allowed(file_path: str) -> bool:
     """Vérifie que le path est dans un root autorisé (anti-traversal)."""
     if not ALLOWED_ROOTS:
         return ALLOW_ALL_PATHS
-    p = file_path.replace("/", os.sep)
+
     try:
-        p_norm_resolved = os.path.normcase(os.path.abspath(os.path.normpath(p)))
+        candidate = _normalize_path_for_compare(file_path)
         for root in ALLOWED_ROOTS:
-            root_norm_resolved = os.path.normcase(os.path.abspath(os.path.normpath(root)))
-            if p_norm_resolved == root_norm_resolved or p_norm_resolved.startswith(root_norm_resolved + os.sep):
+            root_norm = _normalize_path_for_compare(root)
+            if candidate == root_norm or candidate.startswith(root_norm + os.sep):
                 return True
     except (ValueError, OSError):
         pass
