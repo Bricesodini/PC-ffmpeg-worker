@@ -1,0 +1,92 @@
+from __future__ import annotations
+
+import asyncio
+import importlib
+import sys
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+
+@pytest.fixture()
+def main_mod(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    monkeypatch.setenv("ALLOWED_ROOTS", str(tmp_path))
+    monkeypatch.setenv("FFMPEG_DIR", str(tmp_path))
+
+    root = Path(__file__).resolve().parents[1]
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+
+    if "main" in sys.modules:
+        mod = importlib.reload(sys.modules["main"])
+    else:
+        mod = importlib.import_module("main")
+    return mod
+
+
+@pytest.fixture()
+def client(main_mod):
+    mod = main_mod
+    mod._tool_path_or_not_found = lambda name: f"{name}.exe"  # type: ignore[assignment]
+    return TestClient(mod.app)
+
+
+def test_health(client):
+    r = client.get("/health")
+    assert r.status_code == 200
+    payload = r.json()
+    assert payload["ok"] is True
+    assert payload["worker"] == "openreview-ffmpeg-worker"
+    assert payload["version"] == 2
+
+
+def test_path_allowlist(main_mod, tmp_path: Path):
+    allowed = tmp_path / "video.mp4"
+    allowed.write_bytes(b"x")
+
+    assert main_mod._is_path_allowed(str(allowed)) is True
+    assert main_mod._is_path_allowed(str(tmp_path.parent / "outside.mp4")) is False
+
+
+@pytest.mark.parametrize("endpoint,media_type", [
+    ("/thumb/path?seek=1&max_width=320&max_height=180", "image/jpeg"),
+    ("/poster/path?seek=1&max_width=1280&max_height=720", "image/jpeg"),
+    ("/scrub/path?duration=5&frame_count=10&tile_width=320&tile_height=180&fmt=webp", "image/webp"),
+])
+def test_path_endpoints(client, main_mod, tmp_path: Path, endpoint: str, media_type: str):
+    video = tmp_path / "Safari" / "2026_07" / "BAB Guépards.mp4"
+    video.parent.mkdir(parents=True, exist_ok=True)
+    video.write_bytes(b"fake-video")
+
+    def fake_run_ffmpeg(cmd, output_path):
+        output_path.write_bytes(b"out-bytes")
+        return b"out-bytes"
+
+    main_mod._run_ffmpeg = fake_run_ffmpeg  # type: ignore[assignment]
+
+    r = client.post(endpoint, json={"file_path": str(video)})
+    assert r.status_code == 200
+    assert r.headers["content-type"].startswith(media_type)
+    assert r.content == b"out-bytes"
+
+
+def test_path_endpoint_rejects_outside_root(client, tmp_path: Path):
+    outside = tmp_path.parent / "outside.mp4"
+    outside.write_bytes(b"fake")
+
+    r = client.post("/thumb/path?seek=1&max_width=320&max_height=180", json={"file_path": str(outside)})
+    assert r.status_code == 403
+
+
+def test_request_json_accepts_cp1252(main_mod):
+    class FakeRequest:
+        def __init__(self, body: bytes):
+            self._body = body
+
+        async def body(self):
+            return self._body
+
+    req = FakeRequest(__import__("json").dumps({"file_path": r"C:\dossier\BAB Gépards.mp4"}, ensure_ascii=False).encode("cp1252"))
+    payload = asyncio.run(main_mod._request_json(req))
+    assert payload["file_path"].endswith("BAB Gépards.mp4")

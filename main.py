@@ -605,4 +605,6 @@ if __name__ == "__main__":
     print(f"Demarrage du worker ffmpeg sur http://0.0.0.0:{PORT}")
     print(f"ffmpeg : {_tool_path_or_not_found('ffmpeg')}")
     print(f"ffprobe: {_tool_path_or_not_found('ffprobe')}")
+    if not ALLOWED_ROOTS:
+        print("WARNING: ALLOWED_ROOTS est vide (mode dev: tout est autorise)")
     uvicorn.run("main:app", host="0.0.0.0", port=PORT, reload=False)
