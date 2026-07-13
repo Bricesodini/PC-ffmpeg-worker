@@ -4,9 +4,11 @@ import asyncio
 import importlib
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
+from starlette.requests import ClientDisconnect
 
 
 @pytest.fixture()
@@ -130,10 +132,50 @@ def test_request_json_accepts_cp1252(main_mod):
     class FakeRequest:
         def __init__(self, body: bytes):
             self._body = body
+            self.headers = {}
+            self.method = "POST"
+            self.url = SimpleNamespace(path="/probe")
+            self.state = SimpleNamespace(request_id="rid-1")
 
-        async def body(self):
-            return self._body
+        async def stream(self):
+            yield self._body
 
     req = FakeRequest(__import__("json").dumps({"file_path": r"C:\dossier\BAB Gépards.mp4"}, ensure_ascii=False).encode("cp1252"))
     payload = asyncio.run(main_mod._request_json(req))
     assert payload["file_path"].endswith("BAB Gépards.mp4")
+
+
+def test_read_body_limited_rejects_oversized(main_mod):
+    class FakeRequest:
+        def __init__(self):
+            self.headers = {"content-length": "8"}
+            self.method = "POST"
+            self.url = SimpleNamespace(path="/probe")
+            self.state = SimpleNamespace(request_id="rid-2")
+
+        async def stream(self):
+            yield b"1234"
+            yield b"5678"
+
+    req = FakeRequest()
+    with pytest.raises(main_mod.HTTPException) as exc:
+        asyncio.run(main_mod._read_body_limited(req, max_bytes=6, kind="JSON"))
+    assert exc.value.status_code == 413
+
+
+def test_read_body_limited_handles_disconnect(main_mod):
+    class FakeRequest:
+        def __init__(self):
+            self.headers = {}
+            self.method = "POST"
+            self.url = SimpleNamespace(path="/probe")
+            self.state = SimpleNamespace(request_id="rid-3")
+
+        async def stream(self):
+            raise ClientDisconnect()
+            yield b""
+
+    req = FakeRequest()
+    with pytest.raises(main_mod.HTTPException) as exc:
+        asyncio.run(main_mod._read_body_limited(req, max_bytes=10, kind="video"))
+    assert exc.value.status_code == 499

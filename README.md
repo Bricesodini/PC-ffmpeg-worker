@@ -99,6 +99,7 @@ pytest -q
 
 - Les endpoints `/thumb/path`, `/poster/path` et `/scrub/path` ne chargent pas la vidéo en mémoire côté NAS.
 - `ALLOWED_ROOTS` protège contre les chemins hors partage autorisé.
-- Les logs sont en format ligne unique: `method path status duration_ms client`.
+- Les logs incluent `request_id`, méthode, path, statut, durée et client.
 - `GET /health` expose aussi `allowed_roots` et `allow_all_paths`.
+- Les bodies JSON et vidéo sont lus avec une limite configurable (`MAX_JSON_BODY_BYTES`, `MAX_VIDEO_BODY_BYTES`).
 - `redeploy-worker.ps1` stoppe le worker et le watchdog avant de refaire le déploiement.

@@ -16,11 +16,13 @@ from __future__ import annotations
 
 import logging
 import os
+import sys
 import json
 import shutil
 import statistics
 import subprocess
 import tempfile
+import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 from time import perf_counter
@@ -28,27 +30,43 @@ from typing import Any
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import Response
+from starlette.requests import ClientDisconnect
 
 logger = logging.getLogger("openreview.ffmpeg.worker")
+if not logger.handlers:
+    _handler = logging.StreamHandler(sys.stdout)
+    _handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s"))
+    logger.addHandler(_handler)
+logger.setLevel(logging.INFO)
+logger.propagate = False
 
 PORT = 8098
 WORKER_NAME = "openreview-ffmpeg-worker"
 WORKER_VERSION = 2
 FFMPEG_HINT_DIR = Path(os.environ.get("FFMPEG_DIR", r"C:\ffmpeg\bin"))
+MAX_JSON_BODY_BYTES = int(os.environ.get("MAX_JSON_BODY_BYTES", str(1 * 1024 * 1024)))
+MAX_VIDEO_BODY_BYTES = int(os.environ.get("MAX_VIDEO_BODY_BYTES", str(128 * 1024 * 1024)))
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    pid = os.getpid()
     logger.info(
-        "startup worker=%s version=%s ffmpeg=%s ffprobe=%s allowed_roots=%s allow_all_paths=%s",
+        "startup pid=%s worker=%s version=%s ffmpeg=%s ffprobe=%s allowed_roots=%s allow_all_paths=%s max_json_body_bytes=%s max_video_body_bytes=%s",
+        pid,
         WORKER_NAME,
         WORKER_VERSION,
         _tool_path_or_not_found("ffmpeg"),
         _tool_path_or_not_found("ffprobe"),
         ALLOWED_ROOTS if ALLOWED_ROOTS else [],
         ALLOW_ALL_PATHS,
+        MAX_JSON_BODY_BYTES,
+        MAX_VIDEO_BODY_BYTES,
     )
-    yield
+    try:
+        yield
+    finally:
+        logger.info("shutdown pid=%s worker=%s version=%s", pid, WORKER_NAME, WORKER_VERSION)
 
 
 app = FastAPI(
@@ -131,15 +149,28 @@ def _is_path_allowed(file_path: str) -> bool:
 async def _request_logging_middleware(request: Request, call_next):
     started = perf_counter()
     status_code = 500
+    request_id = request.headers.get("x-request-id") or uuid.uuid4().hex[:12]
+    request.state.request_id = request_id
+    client = request.client.host if request.client else "-"
     try:
         response = await call_next(request)
         status_code = response.status_code
         return response
+    except Exception as exc:
+        logger.exception(
+            "request_failed request_id=%s method=%s path=%s client=%s exc=%s",
+            request_id,
+            request.method,
+            request.url.path,
+            client,
+            exc.__class__.__name__,
+        )
+        raise
     finally:
-        client = request.client.host if request.client else "-"
         elapsed_ms = (perf_counter() - started) * 1000.0
         logger.info(
-            "request method=%s path=%s status=%s duration_ms=%.1f client=%s",
+            "request request_id=%s method=%s path=%s status=%s duration_ms=%.1f client=%s",
+            request_id,
             request.method,
             request.url.path,
             status_code,
@@ -148,17 +179,56 @@ async def _request_logging_middleware(request: Request, call_next):
         )
 
 
-async def _video_bytes(request: Request) -> bytes:
-    data = await request.body()
+async def _read_body_limited(request: Request, *, max_bytes: int, kind: str) -> bytes:
+    content_length = request.headers.get("content-length")
+    if content_length:
+        try:
+            if int(content_length) > max_bytes:
+                raise HTTPException(413, f"{kind} trop volumineux (max {max_bytes} octets)")
+        except ValueError:
+            pass
+
+    chunks: list[bytes] = []
+    total = 0
+    try:
+        async for chunk in request.stream():
+            if not chunk:
+                continue
+            total += len(chunk)
+            if total > max_bytes:
+                raise HTTPException(413, f"{kind} trop volumineux (max {max_bytes} octets)")
+            chunks.append(chunk)
+    except ClientDisconnect as exc:
+        logger.warning(
+            "client_disconnect request_id=%s method=%s path=%s",
+            getattr(request.state, "request_id", "-"),
+            request.method,
+            request.url.path,
+        )
+        raise HTTPException(499, "Client disconnected") from exc
+    except MemoryError as exc:
+        logger.exception(
+            "body_memory_error request_id=%s method=%s path=%s kind=%s size_bytes=%s",
+            getattr(request.state, "request_id", "-"),
+            request.method,
+            request.url.path,
+            kind,
+            total,
+        )
+        raise HTTPException(503, f"Mémoire insuffisante pendant la lecture du corps {kind.lower()}") from exc
+
+    data = b"".join(chunks)
     if not data:
         raise HTTPException(400, "Corps de requete vide")
     return data
 
 
+async def _video_bytes(request: Request) -> bytes:
+    return await _read_body_limited(request, max_bytes=MAX_VIDEO_BODY_BYTES, kind="video")
+
+
 async def _request_json(request: Request) -> dict[str, Any]:
-    raw = await request.body()
-    if not raw:
-        raise HTTPException(400, "Corps de requete vide")
+    raw = await _read_body_limited(request, max_bytes=MAX_JSON_BODY_BYTES, kind="JSON")
 
     last_exc: Exception | None = None
     for encoding in ("utf-8", "utf-8-sig", "cp1252", "latin-1"):

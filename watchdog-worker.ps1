@@ -40,8 +40,8 @@ function Get-WorkerPid {
 }
 
 function Start-Worker {
-    Start-Process -FilePath $WorkerBat -WorkingDirectory $WorkerDir -WindowStyle Hidden
-    return "direct"
+    $p = Start-Process -FilePath $WorkerBat -WorkingDirectory $WorkerDir -WindowStyle Hidden -PassThru
+    return $p
 }
 
 Write-Log "watchdog start worker_dir=$WorkerDir port=$Port task=$TaskName"
@@ -49,8 +49,8 @@ $unhealthyCount = 0
 $graceUntil = (Get-Date).AddSeconds($StartupGraceSec)
 
 if (-not (Test-WorkerHealthy)) {
-    $mode = Start-Worker
-    Write-Log "initial start requested mode=$mode"
+    $p = Start-Worker
+    Write-Log "initial start requested mode=direct pid=$($p.Id)"
 }
 
 while ($true) {
@@ -65,7 +65,7 @@ while ($true) {
     $pid = Get-WorkerPid
 
     if ($pid -and $unhealthyCount -ge 3) {
-        Write-Log "worker unhealthy pid=$pid -> kill"
+        Write-Log "worker unhealthy pid=$pid -> kill count=$unhealthyCount"
         try { taskkill /F /PID $pid | Out-Null } catch {}
         Start-Sleep -Seconds 1
     }
@@ -76,13 +76,14 @@ while ($true) {
         continue
     }
 
-    $mode = Start-Worker
-    Write-Log "worker start requested mode=$mode count=$unhealthyCount"
+    $p = Start-Worker
+    Write-Log "worker start requested mode=direct pid=$($p.Id) count=$unhealthyCount"
 
     $deadline = (Get-Date).AddSeconds(20)
     while ((Get-Date) -lt $deadline) {
         if (Test-WorkerHealthy) {
-            Write-Log "worker healthy"
+            $currentPid = Get-WorkerPid
+            Write-Log "worker healthy pid=$currentPid"
             $unhealthyCount = 0
             break
         }
