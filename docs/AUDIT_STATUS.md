@@ -1,9 +1,14 @@
 # Audit status
 
-Current status: no active VBB audit recorded.
+Current status: ops audit completed.
+
+Latest report:
+- `docs/audits/ops-readiness-20260713-2324.md`
+
+Verdict:
+- PARTIAL
 
 Operational note:
-- `ALLOWED_ROOTS` now includes both Review and Archive.
-- The worker compare is UNC-safe and no longer uses `abspath()` for allowlist checks.
-- Healthcheck confirms the updated allowlist.
-- Smoke tests on `/thumb/path` and `/scrub/path` passed with the real archive config.
+- The worker was temporarily unreachable because the process was not listening on 8098 at the time of the check.
+- Visible evidence points to restart instability and unhandled request-body failures in `/probe`.
+- Local reachability is restored now.
