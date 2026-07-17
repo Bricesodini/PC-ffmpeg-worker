@@ -1,7 +1,7 @@
 $ErrorActionPreference = "Stop"
 
 $WorkerDir = $PSScriptRoot
-$TaskName = "OpenReviewWorker"
+$WorkerTaskName = "OpenReviewWorker"
 $WatchdogTaskName = "OpenReviewWorkerWatchdog"
 $LogDir = Join-Path $WorkerDir "logs"
 $VenvPython = Join-Path $WorkerDir ".venv\Scripts\python.exe"
@@ -16,6 +16,10 @@ if (-not (Test-Path $WorkerDir)) {
 
 if (-not (Test-Path $Requirements)) {
     throw "requirements.txt introuvable: $Requirements"
+}
+
+if (-not $IsAdmin) {
+    throw "Administrator rights are required to install the boot-start watchdog. Rerun install-worker.ps1 from an elevated PowerShell session."
 }
 
 if (-not (Test-Path $LogDir)) {
@@ -51,69 +55,37 @@ function Test-WorkerHealthy {
     }
 }
 
-$CurrentUser = [Security.Principal.WindowsIdentity]::GetCurrent().Name
-$WorkerAction = New-ScheduledTaskAction -Execute (Join-Path $WorkerDir "start.bat")
 $WatchdogScript = Join-Path $WorkerDir "watchdog-worker.ps1"
 $WatchdogAction = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$WatchdogScript`""
-$StartupDir = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Startup"
-$RunKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+$StartupTrigger = New-ScheduledTaskTrigger -AtStartup
+$WatchdogSettings = New-ScheduledTaskSettingsSet -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -StartWhenAvailable
+$Principal = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
 $FirewallRuleName = "OpenReview ffmpeg worker 8098"
 
-if ($IsAdmin) {
-    try {
-        Get-NetFirewallRule -DisplayName $FirewallRuleName -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
-        New-NetFirewallRule -DisplayName $FirewallRuleName -Direction Inbound -Action Allow -Protocol TCP -LocalPort 8098 -Profile Any | Out-Null
-    }
-    catch {
-        Write-Warning "Impossible de configurer le firewall automatiquement: $($_.Exception.Message)"
-    }
-
-    $Trigger = New-ScheduledTaskTrigger -AtLogOn
-    $WorkerSettings = New-ScheduledTaskSettingsSet -RestartCount 5 -RestartInterval (New-TimeSpan -Minutes 1) -StartWhenAvailable
-    $WatchdogSettings = New-ScheduledTaskSettingsSet -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -StartWhenAvailable
-    $Principal = New-ScheduledTaskPrincipal -UserId $CurrentUser -LogonType Interactive -RunLevel Highest
-
-    try {
-        if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
-            Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction Stop
-        }
-        if (Get-ScheduledTask -TaskName $WatchdogTaskName -ErrorAction SilentlyContinue) {
-            Unregister-ScheduledTask -TaskName $WatchdogTaskName -Confirm:$false -ErrorAction Stop
-        }
-
-        Register-ScheduledTask -TaskName $TaskName -Action $WorkerAction -Trigger $Trigger -Settings $WorkerSettings -Principal $Principal -ErrorAction Stop | Out-Null
-        Register-ScheduledTask -TaskName $WatchdogTaskName -Action $WatchdogAction -Trigger $Trigger -Settings $WatchdogSettings -Principal $Principal -ErrorAction Stop | Out-Null
-    }
-    catch {
-        $IsAdmin = $false
-    }
+try {
+    Get-NetFirewallRule -DisplayName $FirewallRuleName -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
+    New-NetFirewallRule -DisplayName $FirewallRuleName -Direction Inbound -Action Allow -Protocol TCP -LocalPort 8098 -Profile Any | Out-Null
+}
+catch {
+    Write-Warning "Impossible de configurer le firewall automatiquement: $($_.Exception.Message)"
 }
 
-if (-not $IsAdmin) {
-    if (-not (Test-Path $StartupDir)) {
-        New-Item -ItemType Directory -Path $StartupDir -Force | Out-Null
+try {
+    if (Get-ScheduledTask -TaskName $WorkerTaskName -ErrorAction SilentlyContinue) {
+        Unregister-ScheduledTask -TaskName $WorkerTaskName -Confirm:$false -ErrorAction Stop
+    }
+    if (Get-ScheduledTask -TaskName $WatchdogTaskName -ErrorAction SilentlyContinue) {
+        Unregister-ScheduledTask -TaskName $WatchdogTaskName -Confirm:$false -ErrorAction Stop
     }
 
-    $StartupScript = Join-Path $StartupDir "OpenReviewWorkerWatchdog.bat"
-    $StartupContent = @"
-@echo off
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$WatchdogScript"
-"@
-    Set-Content -Path $StartupScript -Value $StartupContent -Encoding ASCII
-
-    New-Item -Path $RunKey -Force | Out-Null
-    Set-ItemProperty -Path $RunKey -Name "OpenReviewWorkerWatchdog" -Value "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$WatchdogScript`"" | Out-Null
+    Register-ScheduledTask -TaskName $WatchdogTaskName -Action $WatchdogAction -Trigger $StartupTrigger -Settings $WatchdogSettings -Principal $Principal -ErrorAction Stop | Out-Null
+}
+catch {
+    throw "Impossible d'installer la tâche de démarrage SYSTEM: $($_.Exception.Message)"
 }
 
 if (-not (Test-WorkerHealthy)) {
-    $watchdogTask = Get-ScheduledTask -TaskName $WatchdogTaskName -ErrorAction SilentlyContinue
-    if ($watchdogTask) {
-        try { Start-ScheduledTask -TaskName $WatchdogTaskName -ErrorAction Stop | Out-Null } catch {}
-    }
-    else {
-        Start-Process -FilePath "powershell.exe" -ArgumentList @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $WatchdogScript) -WorkingDirectory $WorkerDir -WindowStyle Hidden
-    }
-
+    try { Start-ScheduledTask -TaskName $WatchdogTaskName -ErrorAction Stop | Out-Null } catch {}
     Start-Sleep -Seconds 15
 }
 

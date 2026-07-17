@@ -1,6 +1,6 @@
 param(
     [string]$WorkerDir = $PSScriptRoot,
-    [string]$TaskName = "OpenReviewWorker",
+    [string]$TaskName = "OpenReviewWorkerWatchdog",
     [int]$Port = 8098,
     [int]$PollIntervalSec = 8,
     [int]$StartupGraceSec = 5,

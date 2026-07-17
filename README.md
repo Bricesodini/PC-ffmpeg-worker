@@ -23,9 +23,9 @@ cd C:\openreview-worker
 .\install-worker.ps1
 ```
 
-Le script installe :
-- `OpenReviewWorker` (worker)
-- `OpenReviewWorkerWatchdog` (watchdog)
+À exécuter dans PowerShell administrateur.
+Le script installe une tâche planifiée système `OpenReviewWorkerWatchdog` qui démarre au boot et lance le worker automatiquement.
+Aucune session interactive Brice n’est requise pour le démarrage automatique.
 
 Redéploiement autonome :
 
@@ -102,4 +102,5 @@ pytest -q
 - Les logs incluent `request_id`, méthode, path, statut, durée et client.
 - `GET /health` expose aussi `allowed_roots` et `allow_all_paths`.
 - Les bodies JSON et vidéo sont lus avec une limite configurable (`MAX_JSON_BODY_BYTES`, `MAX_VIDEO_BODY_BYTES`).
+- Le démarrage automatique repose sur une tâche planifiée système au boot, pas sur une session utilisateur.
 - `redeploy-worker.ps1` stoppe le worker et le watchdog avant de refaire le déploiement.

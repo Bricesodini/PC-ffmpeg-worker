@@ -86,14 +86,14 @@ try {
     Write-Host "== Reinstall worker =="
     .\install-worker.ps1
 
-    Write-Host "== Start task =="
-    try { Start-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue | Out-Null } catch {}
+    Write-Host "== Start watchdog =="
+    try { Start-ScheduledTask -TaskName $WatchdogTaskName -ErrorAction SilentlyContinue | Out-Null } catch {}
 
     Write-Host "== Wait health =="
     $health = Wait-Health -TimeoutSec $HealthTimeoutSec
     $health | ConvertTo-Json -Compress
 
-    $principal = Get-ScheduledTask -TaskName $TaskName | Select-Object -ExpandProperty Principal
+    $principal = Get-ScheduledTask -TaskName $WatchdogTaskName | Select-Object -ExpandProperty Principal
     Write-Host ("Principal={0} LogonType={1} RunLevel={2}" -f $principal.UserId, $principal.LogonType, $principal.RunLevel)
 
     if ($TestRestartRecovery) {
