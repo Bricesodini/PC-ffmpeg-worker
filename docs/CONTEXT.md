@@ -3,7 +3,7 @@
 Project: OpenReview Worker
 Purpose: Windows FFmpeg worker for thumbnail / poster / scrub generation.
 Runtime: FastAPI worker + watchdog + system scheduled task.
-Operational note: the worker allowlist now includes Review and Archive roots.
+Operational note: the worker allowlist now includes Review and Films DEF roots.
 Operational note: automatic startup no longer depends on the Brice session; the watchdog is installed to start at boot.
 Operational note: watchdog startup logs now include an explicit boot marker with mode=system/user, identity, and session id so boot-before-profile can be distinguished.
 Operational note: the worker experienced a temporary unreachable period; latest ops audit points to restart instability and `/probe` body handling.
