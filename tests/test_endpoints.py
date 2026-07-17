@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import statistics
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from starlette.requests import ClientDisconnect
@@ -179,3 +182,203 @@ def test_read_body_limited_handles_disconnect(main_mod):
     with pytest.raises(main_mod.HTTPException) as exc:
         asyncio.run(main_mod._read_body_limited(req, max_bytes=10, kind="video"))
     assert exc.value.status_code == 499
+
+
+def test_health_stays_fast_during_long_scrub_and_busy_requests_get_429(main_mod, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"fake-video")
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def fake_generate_scrub_image(*args, **kwargs):
+        assert main_mod.FFMPEG_SLOT.try_acquire() is True
+        started.set()
+        try:
+            await release.wait()
+            return b"scrub-bytes"
+        finally:
+            main_mod.FFMPEG_SLOT.release()
+
+    monkeypatch.setattr(main_mod, "_generate_scrub_image", fake_generate_scrub_image)
+
+    async def scenario():
+        transport = httpx.ASGITransport(app=main_mod.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as async_client:
+            first = asyncio.create_task(
+                async_client.post(
+                    "/scrub/path?duration=5&frame_count=10&tile_width=320&tile_height=180&quality=50&fmt=webp",
+                    json={"file_path": str(video)},
+                )
+            )
+            await asyncio.wait_for(started.wait(), timeout=2)
+
+            health_times = []
+            for _ in range(20):
+                t0 = time.perf_counter()
+                health = await async_client.get("/health")
+                health_times.append(time.perf_counter() - t0)
+                assert health.status_code == 200
+
+            t0 = time.perf_counter()
+            second = await async_client.post("/poster/path", json={"file_path": str(video)})
+            elapsed = time.perf_counter() - t0
+
+            release.set()
+            first_response = await first
+
+            assert first_response.status_code == 200
+            assert first_response.content == b"scrub-bytes"
+            assert second.status_code == 429
+            assert elapsed < 1.0
+            assert second.headers["retry-after"] == "1"
+            payload = second.json()
+            assert payload["code"] == "worker_overloaded"
+            assert payload["category"] == "worker_overloaded"
+            assert payload["retryable"] is True
+            assert payload["request_id"]
+            p95 = sorted(health_times)[int(len(health_times) * 0.95) - 1]
+            assert p95 < 0.25
+
+    asyncio.run(scenario())
+
+
+def test_timeout_kills_ffmpeg_process_tree(main_mod, monkeypatch: pytest.MonkeyPatch):
+    class FakeProcess:
+        def __init__(self):
+            self.pid = 4321
+            self.returncode = None
+            self.killed = False
+            self.done = asyncio.Event()
+
+        async def communicate(self):
+            await self.done.wait()
+            if self.returncode is None:
+                self.returncode = -9 if self.killed else 0
+            return b"", b""
+
+        def kill(self):
+            self.killed = True
+            self.returncode = -9
+            self.done.set()
+
+    proc = FakeProcess()
+    terminate_called = asyncio.Event()
+
+    async def fake_create_subprocess_exec(*args, **kwargs):
+        return proc
+
+    async def fake_terminate_process_tree(pid):
+        assert pid == proc.pid
+        terminate_called.set()
+        proc.kill()
+
+    class FakeRequest:
+        async def is_disconnected(self):
+            return False
+
+    monkeypatch.setattr(main_mod.asyncio, "create_subprocess_exec", fake_create_subprocess_exec)
+    monkeypatch.setattr(main_mod, "_terminate_process_tree", fake_terminate_process_tree)
+
+    async def scenario():
+        async with main_mod._ffmpeg_context(FakeRequest(), deadline_seconds=0.05):
+            with pytest.raises(main_mod.WorkerError) as exc:
+                await main_mod._run_command(["ffmpeg", "-i", "input.mp4"])
+
+        assert exc.value.status_code == 504
+        assert exc.value.category == "retryable"
+        assert terminate_called.is_set() is True
+        assert proc.killed is True
+        assert proc.returncode == -9
+
+    asyncio.run(scenario())
+
+
+def test_client_disconnect_cleans_up_process_tree(main_mod, monkeypatch: pytest.MonkeyPatch):
+    class FakeProcess:
+        def __init__(self):
+            self.pid = 9876
+            self.returncode = None
+            self.killed = False
+            self.done = asyncio.Event()
+
+        async def communicate(self):
+            await self.done.wait()
+            if self.returncode is None:
+                self.returncode = -9 if self.killed else 0
+            return b"", b""
+
+        def kill(self):
+            self.killed = True
+            self.returncode = -9
+            self.done.set()
+
+    proc = FakeProcess()
+    terminate_called = asyncio.Event()
+
+    async def fake_create_subprocess_exec(*args, **kwargs):
+        return proc
+
+    async def fake_terminate_process_tree(pid):
+        assert pid == proc.pid
+        terminate_called.set()
+        proc.kill()
+
+    class DisconnectingRequest:
+        async def is_disconnected(self):
+            return True
+
+    monkeypatch.setattr(main_mod.asyncio, "create_subprocess_exec", fake_create_subprocess_exec)
+    monkeypatch.setattr(main_mod, "_terminate_process_tree", fake_terminate_process_tree)
+
+    async def scenario():
+        async with main_mod._ffmpeg_context(DisconnectingRequest(), deadline_seconds=1.0):
+            with pytest.raises(main_mod.WorkerError) as exc:
+                await main_mod._run_command(["ffmpeg", "-i", "input.mp4"])
+
+        assert exc.value.status_code == 499
+        assert exc.value.category == "retryable"
+        assert terminate_called.is_set() is True
+        assert proc.killed is True
+
+    asyncio.run(scenario())
+
+
+def test_structured_error_payloads_for_media_and_missing_source(main_mod, monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    video = tmp_path / "video.mp4"
+    video.write_bytes(b"fake-video")
+
+    async def fake_run_corrupt(cmd):
+        return main_mod.CommandResult(
+            returncode=1,
+            stdout=b"",
+            stderr=b"Invalid data found when processing input",
+        )
+
+    async def fake_run_missing(cmd):
+        return main_mod.CommandResult(
+            returncode=1,
+            stdout=b"",
+            stderr=b"No such file or directory",
+        )
+
+    monkeypatch.setattr(main_mod, "_ffmpeg", lambda: "ffmpeg")
+    monkeypatch.setattr(main_mod, "_run_command", fake_run_corrupt)
+
+    client = TestClient(main_mod.app)
+    corrupt = client.post("/poster/path", json={"file_path": str(video)})
+    assert corrupt.status_code == 422
+    corrupt_payload = corrupt.json()
+    assert corrupt_payload["code"] == "media_invalid"
+    assert corrupt_payload["category"] == "permanent"
+    assert corrupt_payload["retryable"] is False
+    assert corrupt_payload["request_id"]
+
+    monkeypatch.setattr(main_mod, "_run_command", fake_run_missing)
+    missing = client.post("/poster/path", json={"file_path": str(video)})
+    assert missing.status_code == 404
+    missing_payload = missing.json()
+    assert missing_payload["code"] == "source_missing"
+    assert missing_payload["category"] == "source_missing"
+    assert missing_payload["retryable"] is False
+    assert missing_payload["request_id"]

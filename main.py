@@ -14,22 +14,27 @@ Endpoints:
 
 from __future__ import annotations
 
+import asyncio
+import inspect
 import logging
 import os
 import sys
 import json
 import shutil
 import statistics
-import subprocess
 import tempfile
+import threading
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
+from contextvars import ContextVar
+from dataclasses import dataclass
 from pathlib import Path
 from time import perf_counter
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import Response
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse, Response
 from starlette.requests import ClientDisconnect
 
 logger = logging.getLogger("openreview.ffmpeg.worker")
@@ -46,6 +51,29 @@ WORKER_VERSION = 2
 FFMPEG_HINT_DIR = Path(os.environ.get("FFMPEG_DIR", r"C:\ffmpeg\bin"))
 MAX_JSON_BODY_BYTES = int(os.environ.get("MAX_JSON_BODY_BYTES", str(1 * 1024 * 1024)))
 MAX_VIDEO_BODY_BYTES = int(os.environ.get("MAX_VIDEO_BODY_BYTES", str(128 * 1024 * 1024)))
+POSTER_DEADLINE_SECONDS = float(os.environ.get("POSTER_DEADLINE_SECONDS", "60"))
+SCRUB_DEADLINE_SECONDS = float(os.environ.get("SCRUB_DEADLINE_SECONDS", "180"))
+FFMPEG_GRACE_SECONDS = float(os.environ.get("FFMPEG_GRACE_SECONDS", "5"))
+
+
+class ExclusiveSlot:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._busy = False
+
+    def try_acquire(self) -> bool:
+        with self._lock:
+            if self._busy:
+                return False
+            self._busy = True
+            return True
+
+    def release(self) -> None:
+        with self._lock:
+            self._busy = False
+
+
+FFMPEG_SLOT = ExclusiveSlot()
 
 
 @asynccontextmanager
@@ -245,11 +273,320 @@ async def _request_json(request: Request) -> dict[str, Any]:
     raise HTTPException(400, f"JSON invalide: {last_exc}")
 
 
-def _run(cmd: list[str]) -> subprocess.CompletedProcess[bytes]:
-    return subprocess.run(cmd, capture_output=True)
+@dataclass(slots=True)
+class CommandResult:
+    returncode: int
+    stdout: bytes
+    stderr: bytes
 
 
-def _probe_bytes(ffprobe: str, video_path: Path) -> dict[str, Any]:
+@dataclass(slots=True)
+class WorkerError(Exception):
+    status_code: int
+    code: str
+    category: str
+    retryable: bool
+    detail: str
+    headers: dict[str, str] | None = None
+
+
+CURRENT_REQUEST: ContextVar[Request | None] = ContextVar("CURRENT_REQUEST", default=None)
+CURRENT_DEADLINE_SECONDS: ContextVar[float | None] = ContextVar("CURRENT_DEADLINE_SECONDS", default=None)
+
+_MEDIA_ERROR_MARKERS = (
+    "invalid data found when processing input",
+    "moov atom not found",
+    "could not find codec parameters",
+    "error while decoding",
+    "invalid stream specifier",
+    "corrupt",
+    "truncated",
+)
+_SOURCE_MISSING_MARKERS = (
+    "no such file or directory",
+    "the system cannot find the file specified",
+    "cannot open",
+    "not found",
+)
+
+
+def _request_id_from(request: Request | None) -> str:
+    if request is None:
+        return "-"
+    return getattr(getattr(request, "state", None), "request_id", "-") or "-"
+
+
+def _structured_error_payload(
+    *,
+    code: str,
+    category: str,
+    retryable: bool,
+    request_id: str,
+    detail: str,
+) -> dict[str, Any]:
+    return {
+        "code": code,
+        "category": category,
+        "retryable": retryable,
+        "request_id": request_id,
+        "detail": detail,
+    }
+
+
+def _status_metadata(status_code: int) -> tuple[str, str, bool]:
+    if status_code == 429:
+        return "worker_overloaded", "worker_overloaded", True
+    if status_code == 404:
+        return "source_missing", "source_missing", False
+    if status_code == 504:
+        return "ffmpeg_timeout", "retryable", True
+    if status_code == 503:
+        return "worker_unavailable", "retryable", True
+    if status_code == 499:
+        return "client_disconnected", "retryable", True
+    if status_code in {400, 403, 413, 422}:
+        return "request_invalid", "permanent", False
+    return f"http_{status_code}", "permanent", False
+
+
+@app.exception_handler(WorkerError)
+async def _worker_error_handler(request: Request, exc: WorkerError):
+    payload = _structured_error_payload(
+        code=exc.code,
+        category=exc.category,
+        retryable=exc.retryable,
+        request_id=_request_id_from(request),
+        detail=exc.detail,
+    )
+    headers = exc.headers or {}
+    return JSONResponse(status_code=exc.status_code, content=payload, headers=headers)
+
+
+@app.exception_handler(HTTPException)
+async def _http_exception_handler(request: Request, exc: HTTPException):
+    code, category, retryable = _status_metadata(exc.status_code)
+    detail = exc.detail if isinstance(exc.detail, str) else json.dumps(exc.detail, ensure_ascii=False)
+    headers = dict(exc.headers or {})
+    if exc.status_code == 429:
+        headers.setdefault("Retry-After", "1")
+    return JSONResponse(
+        status_code=exc.status_code,
+        content=_structured_error_payload(
+            code=code,
+            category=category,
+            retryable=retryable,
+            request_id=_request_id_from(request),
+            detail=detail,
+        ),
+        headers=headers,
+    )
+
+
+@app.exception_handler(RequestValidationError)
+async def _validation_exception_handler(request: Request, exc: RequestValidationError):
+    return JSONResponse(
+        status_code=422,
+        content=_structured_error_payload(
+            code="validation_error",
+            category="permanent",
+            retryable=False,
+            request_id=_request_id_from(request),
+            detail=str(exc),
+        ),
+    )
+
+
+async def _maybe_await(value: Any) -> Any:
+    if inspect.isawaitable(value):
+        return await value
+    return value
+
+
+class ExclusiveSlot:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._busy = False
+
+    def try_acquire(self) -> bool:
+        with self._lock:
+            if self._busy:
+                return False
+            self._busy = True
+            return True
+
+    def release(self) -> None:
+        with self._lock:
+            self._busy = False
+
+
+FFMPEG_SLOT = ExclusiveSlot()
+
+
+@asynccontextmanager
+async def _ffmpeg_context(request: Request, *, deadline_seconds: float):
+    request_token = CURRENT_REQUEST.set(request)
+    deadline_token = CURRENT_DEADLINE_SECONDS.set(deadline_seconds)
+    try:
+        yield
+    finally:
+        CURRENT_REQUEST.reset(request_token)
+        CURRENT_DEADLINE_SECONDS.reset(deadline_token)
+
+
+async def _wait_for_disconnect(request: Request) -> bool:
+    checker = getattr(request, "is_disconnected", None)
+    if checker is None:
+        return False
+    try:
+        while True:
+            if await checker():
+                return True
+            await asyncio.sleep(0.1)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        return False
+
+
+async def _terminate_process_tree(pid: int | None) -> None:
+    if not pid:
+        return
+    if os.name == "nt":
+        killer = await asyncio.create_subprocess_exec(
+            "taskkill",
+            "/F",
+            "/T",
+            "/PID",
+            str(pid),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            await asyncio.wait_for(killer.communicate(), timeout=FFMPEG_GRACE_SECONDS)
+        except Exception:
+            killer.kill()
+            with suppress(Exception):
+                await killer.communicate()
+        return
+
+    with suppress(Exception):
+        os.kill(pid, 9)
+
+
+async def _run_command(cmd: list[str], *, deadline_seconds: float | None = None) -> CommandResult:
+    request = CURRENT_REQUEST.get()
+    deadline = deadline_seconds if deadline_seconds is not None else CURRENT_DEADLINE_SECONDS.get()
+    deadline = float(deadline if deadline is not None else POSTER_DEADLINE_SECONDS)
+
+    if not FFMPEG_SLOT.try_acquire():
+        raise WorkerError(
+            status_code=429,
+            code="worker_overloaded",
+            category="worker_overloaded",
+            retryable=True,
+            detail="Worker occupé, réessayer plus tard",
+            headers={"Retry-After": "1"},
+        )
+
+    proc: asyncio.subprocess.Process | None = None
+    communicate_task: asyncio.Task[tuple[bytes, bytes]] | None = None
+    disconnect_task: asyncio.Task[bool] | None = None
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        communicate_task = asyncio.create_task(proc.communicate())
+        disconnect_task = asyncio.create_task(_wait_for_disconnect(request) if request is not None else asyncio.sleep(10**6, result=False))
+        done, _pending = await asyncio.wait(
+            {communicate_task, disconnect_task},
+            timeout=deadline,
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+
+        if communicate_task in done:
+            stdout, stderr = communicate_task.result()
+            if disconnect_task is not None:
+                disconnect_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await disconnect_task
+            return CommandResult(proc.returncode or 0, stdout, stderr)
+
+        if disconnect_task in done:
+            if communicate_task is not None:
+                communicate_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await communicate_task
+            await _terminate_process_tree(getattr(proc, "pid", None))
+            raise WorkerError(
+                status_code=499,
+                code="client_disconnected",
+                category="retryable",
+                retryable=True,
+                detail="Client disconnected",
+            )
+
+        if disconnect_task is not None:
+            disconnect_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await disconnect_task
+        await _terminate_process_tree(getattr(proc, "pid", None))
+        stdout, stderr = await communicate_task
+        result = CommandResult(proc.returncode or -1, stdout, stderr)
+        raise _ffmpeg_failure_from_result(result, timeout=True)
+    except asyncio.CancelledError:
+        await _terminate_process_tree(getattr(proc, "pid", None) if proc is not None else None)
+        raise
+    finally:
+        FFMPEG_SLOT.release()
+
+
+def _stderr_text(stderr: bytes) -> str:
+    return stderr.decode("utf-8", "ignore").strip()[:500]
+
+
+def _matches_marker(text: str, markers: tuple[str, ...]) -> bool:
+    lowered = text.lower()
+    return any(marker in lowered for marker in markers)
+
+
+def _ffmpeg_failure_from_result(result: CommandResult, *, timeout: bool = False) -> WorkerError:
+    text = _stderr_text(result.stderr)
+    if _matches_marker(text, _SOURCE_MISSING_MARKERS):
+        return WorkerError(
+            status_code=404,
+            code="source_missing",
+            category="source_missing",
+            retryable=False,
+            detail=text or "source missing",
+        )
+    if _matches_marker(text, _MEDIA_ERROR_MARKERS):
+        return WorkerError(
+            status_code=422,
+            code="media_invalid",
+            category="permanent",
+            retryable=False,
+            detail=text or "media invalid",
+        )
+    if timeout:
+        return WorkerError(
+            status_code=504,
+            code="ffmpeg_timeout",
+            category="retryable",
+            retryable=True,
+            detail=text or "FFmpeg deadline exceeded",
+        )
+    return WorkerError(
+        status_code=503,
+        code="ffmpeg_failed",
+        category="retryable",
+        retryable=True,
+        detail=text or "FFmpeg a échoué",
+    )
+
+
+async def _probe_bytes(ffprobe: str, video_path: Path) -> dict[str, Any]:
     cmd = [
         ffprobe,
         "-v",
@@ -260,13 +597,19 @@ def _probe_bytes(ffprobe: str, video_path: Path) -> dict[str, Any]:
         "json",
         str(video_path),
     ]
-    result = _run(cmd)
+    result = await _run_command(cmd, deadline_seconds=POSTER_DEADLINE_SECONDS)
     if result.returncode != 0:
-        raise HTTPException(500, result.stderr.decode("utf-8", "ignore")[:500])
+        raise _ffmpeg_failure_from_result(result)
     try:
         payload = json.loads(result.stdout.decode("utf-8", "ignore"))
     except json.JSONDecodeError as exc:
-        raise HTTPException(500, f"ffprobe json invalide: {exc}") from exc
+        raise WorkerError(
+            status_code=422,
+            code="media_invalid",
+            category="permanent",
+            retryable=False,
+            detail=f"ffprobe json invalide: {exc}",
+        ) from exc
     return payload
 
 
@@ -286,7 +629,7 @@ def _first_video_stream(probe: dict[str, Any]) -> dict[str, Any] | None:
     return None
 
 
-def _frame_jpeg(
+async def _frame_jpeg(
     ffmpeg: str,
     video_path: Path,
     output_path: Path,
@@ -317,9 +660,9 @@ def _frame_jpeg(
         str(quality),
         str(output_path),
     ]
-    result = _run(cmd)
+    result = await _run_command(cmd)
     if result.returncode != 0 or not output_path.exists():
-        raise HTTPException(500, result.stderr.decode("utf-8", "ignore")[:500])
+        raise _ffmpeg_failure_from_result(result)
 
 
 def _normalize_image_fmt(fmt: str) -> str:
@@ -349,14 +692,14 @@ def _quality_to_q(quality: int) -> int:
     return max(2, min(31, quality))
 
 
-def _run_ffmpeg(cmd: list[str], output_path: Path) -> bytes:
-    result = _run(cmd)
+async def _run_ffmpeg(cmd: list[str], output_path: Path) -> bytes:
+    result = await _run_command(cmd)
     if result.returncode != 0 or not output_path.exists():
-        raise HTTPException(500, result.stderr.decode("utf-8", "ignore")[:500])
+        raise _ffmpeg_failure_from_result(result)
     return output_path.read_bytes()
 
 
-def _sprite_strip_image(
+async def _sprite_strip_image(
     ffmpeg: str,
     video_path: Path,
     output_path: Path,
@@ -389,12 +732,12 @@ def _sprite_strip_image(
         *_codec_args(fmt, quality),
         str(output_path),
     ]
-    result = _run(cmd)
+    result = await _run_command(cmd)
     if result.returncode != 0 or not output_path.exists():
-        raise HTTPException(500, result.stderr.decode("utf-8", "ignore")[:500])
+        raise _ffmpeg_failure_from_result(result)
 
 
-def _generate_scrub_image(
+async def _generate_scrub_image(
     ffmpeg: str,
     ffprobe: str,
     video_path: Path,
@@ -410,10 +753,10 @@ def _generate_scrub_image(
     image_fmt = _normalize_image_fmt(fmt)
     total_duration = duration
     if total_duration is None:
-        payload = _probe_bytes(ffprobe, video_path)
+        payload = await _maybe_await(_probe_bytes(ffprobe, video_path))
         total_duration = _duration_from_probe(payload) or float(frame_count)
 
-    _sprite_strip_image(
+    await _maybe_await(_sprite_strip_image(
         ffmpeg,
         video_path,
         output_path,
@@ -423,11 +766,11 @@ def _generate_scrub_image(
         tile_height=tile_height,
         fmt=image_fmt,
         quality=quality,
-    )
+    ))
     return output_path.read_bytes()
 
 
-def _luminance_sample(ffmpeg: str, video_path: Path, *, seek: float) -> float:
+async def _luminance_sample(ffmpeg: str, video_path: Path, *, seek: float) -> float:
     cmd = [
         ffmpeg,
         "-y",
@@ -445,9 +788,9 @@ def _luminance_sample(ffmpeg: str, video_path: Path, *, seek: float) -> float:
         "rawvideo",
         "pipe:1",
     ]
-    result = _run(cmd)
+    result = await _run_command(cmd)
     if result.returncode != 0 or not result.stdout:
-        raise HTTPException(500, result.stderr.decode("utf-8", "ignore")[:500])
+        raise _ffmpeg_failure_from_result(result)
     values = list(result.stdout)
     return round(statistics.fmean(values) / 255.0, 4)
 
@@ -479,12 +822,13 @@ async def probe(request: Request) -> dict[str, Any]:
             "endpoint": "probe",
         }
 
-    ffprobe = _ffprobe()
-    video_bytes = await _video_bytes(request)
-    with tempfile.TemporaryDirectory() as tmpdir:
-        tmp_in = Path(tmpdir) / "input.video"
-        tmp_in.write_bytes(video_bytes)
-        payload = _probe_bytes(ffprobe, tmp_in)
+    async with _ffmpeg_context(request, deadline_seconds=POSTER_DEADLINE_SECONDS):
+        ffprobe = _ffprobe()
+        video_bytes = await _video_bytes(request)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_in = Path(tmpdir) / "input.video"
+            tmp_in.write_bytes(video_bytes)
+            payload = await _maybe_await(_probe_bytes(ffprobe, tmp_in))
 
     stream = _first_video_stream(payload)
     return {
@@ -503,14 +847,15 @@ async def thumb(
     request: Request,
     seek: float = Query(1.0, description="Position en secondes pour l'extraction"),
 ) -> Response:
-    ffmpeg = _ffmpeg()
-    video_bytes = await _video_bytes(request)
-    with tempfile.TemporaryDirectory() as tmpdir:
-        tmp_in = Path(tmpdir) / "input.video"
-        tmp_out = Path(tmpdir) / "thumb.jpg"
-        tmp_in.write_bytes(video_bytes)
-        _frame_jpeg(ffmpeg, tmp_in, tmp_out, seek=seek, width=320, height=180, quality=3)
-        return Response(content=tmp_out.read_bytes(), media_type="image/jpeg")
+    async with _ffmpeg_context(request, deadline_seconds=POSTER_DEADLINE_SECONDS):
+        ffmpeg = _ffmpeg()
+        video_bytes = await _video_bytes(request)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_in = Path(tmpdir) / "input.video"
+            tmp_out = Path(tmpdir) / "thumb.jpg"
+            tmp_in.write_bytes(video_bytes)
+            await _maybe_await(_frame_jpeg(ffmpeg, tmp_in, tmp_out, seek=seek, width=320, height=180, quality=3))
+            return Response(content=tmp_out.read_bytes(), media_type="image/jpeg")
 
 
 @app.post("/poster")
@@ -518,14 +863,15 @@ async def poster(
     request: Request,
     seek: float = Query(2.0, description="Position en secondes pour l'extraction"),
 ) -> Response:
-    ffmpeg = _ffmpeg()
-    video_bytes = await _video_bytes(request)
-    with tempfile.TemporaryDirectory() as tmpdir:
-        tmp_in = Path(tmpdir) / "input.video"
-        tmp_out = Path(tmpdir) / "poster.jpg"
-        tmp_in.write_bytes(video_bytes)
-        _frame_jpeg(ffmpeg, tmp_in, tmp_out, seek=seek, width=1280, height=720, quality=4)
-        return Response(content=tmp_out.read_bytes(), media_type="image/jpeg")
+    async with _ffmpeg_context(request, deadline_seconds=POSTER_DEADLINE_SECONDS):
+        ffmpeg = _ffmpeg()
+        video_bytes = await _video_bytes(request)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_in = Path(tmpdir) / "input.video"
+            tmp_out = Path(tmpdir) / "poster.jpg"
+            tmp_in.write_bytes(video_bytes)
+            await _maybe_await(_frame_jpeg(ffmpeg, tmp_in, tmp_out, seek=seek, width=1280, height=720, quality=4))
+            return Response(content=tmp_out.read_bytes(), media_type="image/jpeg")
 
 
 @app.post("/scrub")
@@ -538,29 +884,30 @@ async def scrub(
     quality: int = Query(50, ge=0, le=100, description="Qualite d'encodage"),
     fmt: str = Query("webp", pattern=r"^(webp|jpg|jpeg)$", description="Format de sortie"),
 ) -> Response:
-    ffmpeg = _ffmpeg()
-    ffprobe = _ffprobe()
-    video_bytes = await _video_bytes(request)
-    image_fmt = _normalize_image_fmt(fmt)
+    async with _ffmpeg_context(request, deadline_seconds=SCRUB_DEADLINE_SECONDS):
+        ffmpeg = _ffmpeg()
+        ffprobe = _ffprobe()
+        video_bytes = await _video_bytes(request)
+        image_fmt = _normalize_image_fmt(fmt)
 
-    with tempfile.TemporaryDirectory() as tmpdir:
-        tmp_in = Path(tmpdir) / "input.video"
-        tmp_out = Path(tmpdir) / f"scrub{_image_suffix(image_fmt)}"
-        tmp_in.write_bytes(video_bytes)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_in = Path(tmpdir) / "input.video"
+            tmp_out = Path(tmpdir) / f"scrub{_image_suffix(image_fmt)}"
+            tmp_in.write_bytes(video_bytes)
 
-        data = _generate_scrub_image(
-            ffmpeg,
-            ffprobe,
-            tmp_in,
-            tmp_out,
-            duration=duration,
-            frame_count=frame_count,
-            tile_width=tile_width,
-            tile_height=tile_height,
-            quality=quality,
-            fmt=image_fmt,
-        )
-        return Response(content=data, media_type=_image_media_type(image_fmt))
+            data = await _maybe_await(_generate_scrub_image(
+                ffmpeg,
+                ffprobe,
+                tmp_in,
+                tmp_out,
+                duration=duration,
+                frame_count=frame_count,
+                tile_width=tile_width,
+                tile_height=tile_height,
+                quality=quality,
+                fmt=image_fmt,
+            ))
+            return Response(content=data, media_type=_image_media_type(image_fmt))
 
 
 # ─── Path-based endpoints (NAS → PC en SMB, 0 bytes transférés) ──────────
@@ -575,37 +922,38 @@ async def generate_thumb_path(
     quality: int = Query(70, ge=1, le=100),
 ) -> Response:
     """Génère un thumbnail à partir d'un file_path (SMB/mount)."""
-    ffmpeg = _ffmpeg()
-    body = await _request_json(request)
-    file_path = body.get("file_path")
-    if not file_path:
-        raise HTTPException(400, "file_path manquant dans le body")
-    if not _is_path_allowed(file_path):
-        raise HTTPException(403, f"file_path non autorisé: {file_path}")
-    if not Path(file_path).exists():
-        raise HTTPException(404, f"fichier introuvable: {file_path}")
+    async with _ffmpeg_context(request, deadline_seconds=POSTER_DEADLINE_SECONDS):
+        ffmpeg = _ffmpeg()
+        body = await _request_json(request)
+        file_path = body.get("file_path")
+        if not file_path:
+            raise HTTPException(400, "file_path manquant dans le body")
+        if not _is_path_allowed(file_path):
+            raise HTTPException(403, f"file_path non autorisé: {file_path}")
+        if not Path(file_path).exists():
+            raise HTTPException(404, f"fichier introuvable: {file_path}")
 
-    with tempfile.TemporaryDirectory() as tmpdir:
-        tmp_out = Path(tmpdir) / "thumb.jpg"
-        cmd = [
-            ffmpeg,
-            "-y",
-            "-loglevel",
-            "error",
-            "-ss",
-            f"{seek:.3f}",
-            "-i",
-            file_path,
-            "-frames:v",
-            "1",
-            "-vf",
-            f"scale={max_width}:{max_height}:force_original_aspect_ratio=decrease",
-            "-q:v",
-            str(_quality_to_q(quality)),
-            str(tmp_out),
-        ]
-        data = _run_ffmpeg(cmd, tmp_out)
-    return Response(content=data, media_type="image/jpeg")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_out = Path(tmpdir) / "thumb.jpg"
+            cmd = [
+                ffmpeg,
+                "-y",
+                "-loglevel",
+                "error",
+                "-ss",
+                f"{seek:.3f}",
+                "-i",
+                file_path,
+                "-frames:v",
+                "1",
+                "-vf",
+                f"scale={max_width}:{max_height}:force_original_aspect_ratio=decrease",
+                "-q:v",
+                str(_quality_to_q(quality)),
+                str(tmp_out),
+            ]
+            data = await _maybe_await(_run_ffmpeg(cmd, tmp_out))
+        return Response(content=data, media_type="image/jpeg")
 
 
 @app.post("/poster/path")
@@ -617,37 +965,38 @@ async def generate_poster_path(
     quality: int = Query(85, ge=1, le=100),
 ) -> Response:
     """Génère un poster 1280×720 à partir d'un file_path."""
-    ffmpeg = _ffmpeg()
-    body = await _request_json(request)
-    file_path = body.get("file_path")
-    if not file_path:
-        raise HTTPException(400, "file_path manquant dans le body")
-    if not _is_path_allowed(file_path):
-        raise HTTPException(403, f"file_path non autorisé: {file_path}")
-    if not Path(file_path).exists():
-        raise HTTPException(404, f"fichier introuvable: {file_path}")
+    async with _ffmpeg_context(request, deadline_seconds=POSTER_DEADLINE_SECONDS):
+        ffmpeg = _ffmpeg()
+        body = await _request_json(request)
+        file_path = body.get("file_path")
+        if not file_path:
+            raise HTTPException(400, "file_path manquant dans le body")
+        if not _is_path_allowed(file_path):
+            raise HTTPException(403, f"file_path non autorisé: {file_path}")
+        if not Path(file_path).exists():
+            raise HTTPException(404, f"fichier introuvable: {file_path}")
 
-    with tempfile.TemporaryDirectory() as tmpdir:
-        tmp_out = Path(tmpdir) / "poster.jpg"
-        cmd = [
-            ffmpeg,
-            "-y",
-            "-loglevel",
-            "error",
-            "-ss",
-            f"{seek:.3f}",
-            "-i",
-            file_path,
-            "-frames:v",
-            "1",
-            "-vf",
-            f"scale={max_width}:{max_height}:force_original_aspect_ratio=decrease",
-            "-q:v",
-            str(_quality_to_q(quality)),
-            str(tmp_out),
-        ]
-        data = _run_ffmpeg(cmd, tmp_out)
-    return Response(content=data, media_type="image/jpeg")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_out = Path(tmpdir) / "poster.jpg"
+            cmd = [
+                ffmpeg,
+                "-y",
+                "-loglevel",
+                "error",
+                "-ss",
+                f"{seek:.3f}",
+                "-i",
+                file_path,
+                "-frames:v",
+                "1",
+                "-vf",
+                f"scale={max_width}:{max_height}:force_original_aspect_ratio=decrease",
+                "-q:v",
+                str(_quality_to_q(quality)),
+                str(tmp_out),
+            ]
+            data = await _maybe_await(_run_ffmpeg(cmd, tmp_out))
+        return Response(content=data, media_type="image/jpeg")
 
 
 @app.post("/scrub/path")
@@ -661,35 +1010,36 @@ async def generate_scrub_path(
     fmt: str = Query("webp", pattern=r"^(webp|jpg|jpeg)$"),
 ) -> Response:
     """Génère un scrub strip (10 frames) à partir d'un file_path."""
-    ffmpeg = _ffmpeg()
-    body = await _request_json(request)
-    file_path = body.get("file_path")
-    if not file_path:
-        raise HTTPException(400, "file_path manquant dans le body")
-    if not _is_path_allowed(file_path):
-        raise HTTPException(403, f"file_path non autorisé: {file_path}")
-    if not Path(file_path).exists():
-        raise HTTPException(404, f"fichier introuvable: {file_path}")
+    async with _ffmpeg_context(request, deadline_seconds=SCRUB_DEADLINE_SECONDS):
+        ffmpeg = _ffmpeg()
+        body = await _request_json(request)
+        file_path = body.get("file_path")
+        if not file_path:
+            raise HTTPException(400, "file_path manquant dans le body")
+        if not _is_path_allowed(file_path):
+            raise HTTPException(403, f"file_path non autorisé: {file_path}")
+        if not Path(file_path).exists():
+            raise HTTPException(404, f"fichier introuvable: {file_path}")
 
-    ffprobe = _ffprobe()
-    image_fmt = _normalize_image_fmt(fmt)
+        ffprobe = _ffprobe()
+        image_fmt = _normalize_image_fmt(fmt)
 
-    with tempfile.TemporaryDirectory() as tmpdir:
-        tmp_out = Path(tmpdir) / f"scrub{_image_suffix(image_fmt)}"
-        data = _generate_scrub_image(
-            ffmpeg,
-            ffprobe,
-            Path(file_path),
-            tmp_out,
-            duration=duration,
-            frame_count=frame_count,
-            tile_width=tile_width,
-            tile_height=tile_height,
-            quality=quality,
-            fmt=image_fmt,
-        )
-    media_type = _image_media_type(image_fmt)
-    return Response(content=data, media_type=media_type)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_out = Path(tmpdir) / f"scrub{_image_suffix(image_fmt)}"
+            data = await _maybe_await(_generate_scrub_image(
+                ffmpeg,
+                ffprobe,
+                Path(file_path),
+                tmp_out,
+                duration=duration,
+                frame_count=frame_count,
+                tile_width=tile_width,
+                tile_height=tile_height,
+                quality=quality,
+                fmt=image_fmt,
+            ))
+        media_type = _image_media_type(image_fmt)
+        return Response(content=data, media_type=media_type)
 
 
 @app.post("/luminance")
@@ -697,12 +1047,13 @@ async def luminance(
     request: Request,
     seek: float = Query(0.0, description="Position en secondes pour l'estimation"),
 ) -> dict[str, Any]:
-    ffmpeg = _ffmpeg()
-    video_bytes = await _video_bytes(request)
-    with tempfile.TemporaryDirectory() as tmpdir:
-        tmp_in = Path(tmpdir) / "input.video"
-        tmp_in.write_bytes(video_bytes)
-        value = _luminance_sample(ffmpeg, tmp_in, seek=seek)
+    async with _ffmpeg_context(request, deadline_seconds=POSTER_DEADLINE_SECONDS):
+        ffmpeg = _ffmpeg()
+        video_bytes = await _video_bytes(request)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_in = Path(tmpdir) / "input.video"
+            tmp_in.write_bytes(video_bytes)
+            value = await _maybe_await(_luminance_sample(ffmpeg, tmp_in, seek=seek))
     return {"ok": True, "worker": WORKER_NAME, "version": WORKER_VERSION, "luminance": value}
 
 
@@ -712,32 +1063,33 @@ async def sprite(
     duration: float | None = Query(None, description="Duree totale de la video en secondes"),
     n_frames: int = Query(10, ge=1, le=200, description="Nombre de frames dans le sprite"),
 ) -> Response:
-    ffmpeg = _ffmpeg()
-    ffprobe = _ffprobe()
-    video_bytes = await _video_bytes(request)
+    async with _ffmpeg_context(request, deadline_seconds=SCRUB_DEADLINE_SECONDS):
+        ffmpeg = _ffmpeg()
+        ffprobe = _ffprobe()
+        video_bytes = await _video_bytes(request)
 
-    with tempfile.TemporaryDirectory() as tmpdir:
-        tmp_in = Path(tmpdir) / "input.video"
-        tmp_out = Path(tmpdir) / "sprite.jpg"
-        tmp_in.write_bytes(video_bytes)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_in = Path(tmpdir) / "input.video"
+            tmp_out = Path(tmpdir) / "sprite.jpg"
+            tmp_in.write_bytes(video_bytes)
 
-        total_duration = duration
-        if total_duration is None:
-            payload = _probe_bytes(ffprobe, tmp_in)
-            total_duration = _duration_from_probe(payload) or float(n_frames)
+            total_duration = duration
+            if total_duration is None:
+                payload = await _maybe_await(_probe_bytes(ffprobe, tmp_in))
+                total_duration = _duration_from_probe(payload) or float(n_frames)
 
-        _sprite_strip_image(
-            ffmpeg,
-            tmp_in,
-            tmp_out,
-            duration=total_duration,
-            n_frames=n_frames,
-            tile_width=320,
-            tile_height=180,
-            fmt="jpg",
-            quality=5,
-        )
-        return Response(content=tmp_out.read_bytes(), media_type="image/jpeg")
+            await _maybe_await(_sprite_strip_image(
+                ffmpeg,
+                tmp_in,
+                tmp_out,
+                duration=total_duration,
+                n_frames=n_frames,
+                tile_width=320,
+                tile_height=180,
+                fmt="jpg",
+                quality=5,
+            ))
+            return Response(content=tmp_out.read_bytes(), media_type="image/jpeg")
 
 
 if __name__ == "__main__":
