@@ -18,7 +18,13 @@ if exist "%VENV_PYTHON%" (
 set "FFMPEG_DIR=%FFMPEG_DIR%"
 set "PATH=%FFMPEG_DIR%;%PATH%"
 
-if not defined ALLOWED_ROOTS set "ALLOWED_ROOTS=\\bricesodini\Video_editing\Review;\\bricesodini\Video_editing\Films DEF"
+set "ALLOWED_ROOTS=\\bricesodini\Video_editing\Review;\\bricesodini\Video_editing\Films DEF"
+set "REVIEW_BUCKET_ROOTS=\\bricesodini\Video_editing\Review"
+set "FILMS_DEF_BUCKET_ROOTS=\\bricesodini\Video_editing\Films DEF"
+set "GLOBAL_FFMPEG_CAP=4"
+set "BYTES_FFMPEG_CAP=1"
+set "REVIEW_FFMPEG_CAP=2"
+set "FILMS_DEF_FFMPEG_CAP=2"
 
 cd /d "%WORKER_DIR%"
 echo [%date% %time%] start worker_dir=%WORKER_DIR% port=%PORT% allowed_roots=%ALLOWED_ROOTS% allow_all_paths=%ALLOW_ALL_PATHS% >> "%LOG_DIR%\service.log"

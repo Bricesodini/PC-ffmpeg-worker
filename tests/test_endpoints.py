@@ -243,6 +243,87 @@ def test_health_stays_fast_during_long_scrub_and_busy_requests_get_429(main_mod,
     asyncio.run(scenario())
 
 
+def test_canary_two_plus_two_path_capacity_and_health(main_mod, monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    review_root = tmp_path / "Review"
+    films_root = tmp_path / "Films DEF"
+    review_root.mkdir(parents=True, exist_ok=True)
+    films_root.mkdir(parents=True, exist_ok=True)
+
+    review_file = review_root / "clip-review.mp4"
+    films_file = films_root / "clip-films.mp4"
+    review_file.write_bytes(b"x")
+    films_file.write_bytes(b"x")
+
+    main_mod.ALLOWED_ROOTS = [str(review_root), str(films_root)]
+    main_mod.REVIEW_BUCKET_ROOTS = [str(review_root)]
+    main_mod.FILMS_DEF_BUCKET_ROOTS = [str(films_root)]
+    main_mod.FFMPEG_SLOT = main_mod.CapacityGate(4, name="global")
+    main_mod.PATH_BUCKET_GATES = {
+        "bytes": main_mod.CapacityGate(1, name="bytes"),
+        "review": main_mod.CapacityGate(2, name="review"),
+        "films_def": main_mod.CapacityGate(2, name="films_def"),
+    }
+    monkeypatch.setattr(main_mod, "_ffmpeg", lambda: "ffmpeg")
+
+    started = 0
+    started_event = asyncio.Event()
+    release = asyncio.Event()
+    lock = asyncio.Lock()
+
+    class FakeProcess:
+        def __init__(self, output_path: Path):
+            self.pid = id(output_path) % 100000
+            self.returncode = 0
+            self.output_path = output_path
+
+        async def communicate(self):
+            nonlocal started
+            async with lock:
+                started += 1
+                if started >= 4:
+                    started_event.set()
+            await release.wait()
+            self.output_path.write_bytes(b"ok-bytes")
+            return b"", b""
+
+    async def fake_create_subprocess_exec(*args, **kwargs):
+        return FakeProcess(Path(args[-1]))
+
+    monkeypatch.setattr(main_mod.asyncio, "create_subprocess_exec", fake_create_subprocess_exec)
+
+    async def scenario():
+        transport = httpx.ASGITransport(app=main_mod.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as async_client:
+            tasks = [
+                asyncio.create_task(async_client.post("/poster/path?seek=1&max_width=1280&max_height=720", json={"file_path": str(review_file)})),
+                asyncio.create_task(async_client.post("/scrub/path?duration=5&frame_count=10&tile_width=320&tile_height=180&fmt=webp", json={"file_path": str(review_file)})),
+                asyncio.create_task(async_client.post("/poster/path?seek=1&max_width=1280&max_height=720", json={"file_path": str(films_file)})),
+                asyncio.create_task(async_client.post("/scrub/path?duration=5&frame_count=10&tile_width=320&tile_height=180&fmt=webp", json={"file_path": str(films_file)})),
+            ]
+            await asyncio.wait_for(started_event.wait(), timeout=3)
+
+            health_times = []
+            for _ in range(10):
+                t0 = time.perf_counter()
+                health = await async_client.get("/health")
+                health_times.append(time.perf_counter() - t0)
+                assert health.status_code == 200
+
+            fifth = await async_client.post("/poster/path?seek=1&max_width=1280&max_height=720", json={"file_path": str(review_file)})
+            assert fifth.status_code == 429
+            assert fifth.headers["retry-after"] == "1"
+
+            release.set()
+            results = await asyncio.gather(*tasks)
+
+            assert all(r.status_code == 200 for r in results)
+            assert started == 4
+            p95 = sorted(health_times)[int(len(health_times) * 0.95) - 1]
+            assert p95 < 0.25
+
+    asyncio.run(scenario())
+
+
 def test_timeout_kills_ffmpeg_process_tree(main_mod, monkeypatch: pytest.MonkeyPatch):
     class FakeProcess:
         def __init__(self):

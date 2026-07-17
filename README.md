@@ -41,6 +41,16 @@ Le worker écoute sur `http://127.0.0.1:8098`.
 
 Délimite les chemins SMB/mount autorisés pour les endpoints `/path`.
 
+### Capacités FFmpeg (canari)
+
+Variables d’environnement disponibles :
+
+- `GLOBAL_FFMPEG_CAP` : plafond global (canari 2+2 = `4`)
+- `BYTES_FFMPEG_CAP` : capacité des routes non path (défaut `1`)
+- `REVIEW_FFMPEG_CAP` : capacité pour `\\bricesodini\Video_editing\Review` (canari `2`)
+- `FILMS_DEF_FFMPEG_CAP` : capacité pour `\\bricesodini\Video_editing\Films DEF` (canari `2`)
+- `REVIEW_BUCKET_ROOTS` / `FILMS_DEF_BUCKET_ROOTS` : racines UNC de routage
+
 Exemple :
 
 ```powershell
