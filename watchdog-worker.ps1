@@ -44,7 +44,11 @@ function Start-Worker {
     return $p
 }
 
-Write-Log "watchdog start worker_dir=$WorkerDir port=$Port task=$TaskName"
+$currentIdentity = [Security.Principal.WindowsIdentity]::GetCurrent()
+$currentSessionId = [System.Diagnostics.Process]::GetCurrentProcess().SessionId
+$currentUser = $currentIdentity.Name
+$mode = if ($currentIdentity.IsSystem) { "system" } else { "user" }
+Write-Log "watchdog start mode=$mode identity=$currentUser session=$currentSessionId worker_dir=$WorkerDir port=$Port task=$TaskName"
 $unhealthyCount = 0
 $graceUntil = (Get-Date).AddSeconds($StartupGraceSec)
 
