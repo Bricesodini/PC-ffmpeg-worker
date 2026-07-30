@@ -27,10 +27,16 @@ if (-not (Test-Path $LogDir)) {
 }
 
 $Python = $null
-foreach ($candidate in @("python", "py")) {
-    $cmd = Get-Command $candidate -ErrorAction SilentlyContinue
+$PythonArgs = @()
+foreach ($candidate in @(
+    @{ Command = "py"; Args = @("-3.12") },
+    @{ Command = "python"; Args = @() },
+    @{ Command = "py"; Args = @() }
+)) {
+    $cmd = Get-Command $candidate.Command -ErrorAction SilentlyContinue
     if ($cmd) {
         $Python = $cmd.Source
+        $PythonArgs = $candidate.Args
         break
     }
 }
@@ -39,8 +45,21 @@ if (-not $Python) {
     throw "Python introuvable sur ce PC"
 }
 
+$TargetPythonVersion = "3.12"
+if (Test-Path $VenvPython) {
+    try {
+        $CurrentVersion = (& $VenvPython -c "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}')").Trim()
+    }
+    catch {
+        $CurrentVersion = $null
+    }
+    if ($CurrentVersion -ne $TargetPythonVersion) {
+        Remove-Item -Recurse -Force (Join-Path $WorkerDir ".venv")
+    }
+}
+
 if (-not (Test-Path $VenvPython)) {
-    & $Python -m venv (Join-Path $WorkerDir ".venv")
+    & $Python @PythonArgs -m venv (Join-Path $WorkerDir ".venv")
 }
 
 & $VenvPython -m pip install -r $Requirements
