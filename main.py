@@ -18,6 +18,7 @@ import asyncio
 import inspect
 import logging
 import os
+import subprocess
 import sys
 import json
 import shutil
@@ -35,6 +36,7 @@ from typing import Any
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
+from PIL import Image
 from starlette.requests import ClientDisconnect
 
 logger = logging.getLogger("openreview.ffmpeg.worker")
@@ -1167,6 +1169,157 @@ async def sprite(
                 quality=5,
             ))
             return Response(content=tmp_out.read_bytes(), media_type="image/jpeg")
+
+
+@app.post("/trim")
+async def trim(
+    request: Request,
+    skip_start: float = Query(0.0, ge=0, description="Secondes à sauter au début"),
+    max_duration: float = Query(60.0, gt=0, le=300, description="Durée max du trailer final"),
+):
+    """Skip intro studio (5-10s) + limite durée. Retourne MP4 re-encodé (rapide)."""
+    async with _ffmpeg_context(request, deadline_seconds=POSTER_DEADLINE_SECONDS, path_bucket="bytes"):
+        ffmpeg = _ffmpeg()
+        video_bytes = await _video_bytes(request)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_in = Path(tmpdir) / "input.video"
+            tmp_out = Path(tmpdir) / "trimmed.mp4"
+            tmp_in.write_bytes(video_bytes)
+            cmd = [
+                ffmpeg, "-y", "-loglevel", "error",
+                "-ss", f"{skip_start:.3f}",
+                "-i", str(tmp_in),
+                "-t", f"{max_duration:.3f}",
+                "-c:v", "libx264", "-preset", "fast", "-crf", "23",
+                "-c:a", "aac", "-b:a", "128k",
+                "-movflags", "+faststart",
+                str(tmp_out),
+            ]
+            data = await _run_ffmpeg(cmd, tmp_out)
+    return Response(content=data, media_type="video/mp4")
+
+
+@app.post("/thumb-grid")
+async def thumb_grid(
+    request: Request,
+    duration: float = Query(..., gt=0, description="Durée totale de la vidéo en secondes"),
+    rows: int = Query(3, ge=1, le=10, description="Nombre de lignes"),
+    cols: int = Query(4, ge=1, le=10, description="Nombre de colonnes"),
+    tile_width: int = Query(240, ge=32, le=512, description="Largeur d'une vignette"),
+    tile_height: int = Query(135, ge=32, le=512, description="Hauteur d'une vignette"),
+    quality: int = Query(70, ge=1, le=100, description="Qualité JPEG"),
+):
+    """Génère une grille rows×cols (=rows*cols vignettes) sample à intervalle régulier."""
+    async with _ffmpeg_context(request, deadline_seconds=SCRUB_DEADLINE_SECONDS, path_bucket="bytes"):
+        ffmpeg = _ffmpeg()
+        video_bytes = await _video_bytes(request)
+        if duration <= 0:
+            raise HTTPException(400, "duration doit être > 0")
+
+        n_frames = rows * cols
+        n_frames = min(n_frames, max(1, int(duration)))
+        interval = duration / n_frames
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_in = Path(tmpdir) / "input.video"
+            tmp_out = Path(tmpdir) / "grid.jpg"
+            tmp_in.write_bytes(video_bytes)
+            cmd = [
+                ffmpeg, "-y", "-loglevel", "error",
+                "-i", str(tmp_in),
+                "-vf", (
+                    f"fps=1/{interval:.4f},"
+                    f"scale={tile_width}:{tile_height}:force_original_aspect_ratio=decrease,"
+                    f"pad={tile_width}:{tile_height}:(ow-iw)/2:(oh-ih)/2,"
+                    f"tile={cols}x{rows}"
+                ),
+                "-frames:v", "1",
+                "-q:v", str(_quality_to_q(quality)),
+                str(tmp_out),
+            ]
+            data = await _run_ffmpeg(cmd, tmp_out)
+    return Response(content=data, media_type="image/jpeg")
+
+
+@app.post("/perceptual-hash")
+async def perceptual_hash(
+    request: Request,
+    duration: float = Query(..., gt=0, description="Durée totale en secondes"),
+    frame_count: int = Query(8, ge=2, le=32, description="Nombre de frames à sampler"),
+):
+    """Calcule un pHash moyen sur N frames échantillonnées.
+
+    Le pHash est un hash perceptuel 64-bit (16 hex chars) robuste aux
+    transformations mineures (resize, compression, légère crop).
+
+    Returns:
+        JSON {phash: str, frames_sampled: int, duration: float}
+    """
+    ffmpeg = _ffmpeg()
+    video_bytes = await _video_bytes(request)
+    if duration <= 0:
+        raise HTTPException(400, "duration doit être > 0")
+
+    n_frames = min(frame_count, max(2, int(duration)))
+    interval = duration / n_frames
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_in = Path(tmpdir) / "input.video"
+        frames_dir = Path(tmpdir) / "frames"
+        frames_dir.mkdir()
+        tmp_in.write_bytes(video_bytes)
+
+        cmd = [
+            ffmpeg, "-loglevel", "error",
+            "-i", str(tmp_in),
+            "-vf", f"fps=1/{interval:.4f},scale=32:32:force_original_aspect_ratio=decrease,pad=32:32:(ow-iw)/2:(oh-ih)/2",
+            "-frames:v", str(n_frames),
+            str(frames_dir / "frame_%02d.png"),
+        ]
+        proc = subprocess.run(cmd, capture_output=True, timeout=30)
+        if proc.returncode != 0:
+            err = (proc.stderr or b"").decode("utf-8", "ignore")[:300]
+            raise HTTPException(500, f"ffmpeg frame extraction failed: {err}")
+
+        frame_hashes = []
+        for frame_path in sorted(frames_dir.glob("frame_*.png")):
+            with Image.open(frame_path) as img:
+                frame_hashes.append(_compute_phash(img))
+
+    if not frame_hashes:
+        raise HTTPException(500, "aucune frame extraite")
+
+    final_hash = 0
+    for i in range(64):
+        ones = sum((h >> i) & 1 for h in frame_hashes)
+        if ones > len(frame_hashes) // 2:
+            final_hash |= (1 << i)
+
+    return JSONResponse({
+        "phash": f"{final_hash:016x}",
+        "frames_sampled": len(frame_hashes),
+        "duration": duration,
+    })
+
+
+def _compute_phash(img: Image.Image, size: int = 8) -> int:
+    """Calcule un pHash 64-bit sur une image PIL.
+
+    Algorithme simplifié :
+    1. Resize à 32×32 grayscale
+    2. Resize à size×size (8×8)
+    3. Calcul médiane
+    4. Pour chaque pixel : 1 si > médiane, 0 sinon → 64 bits
+    """
+    img = img.convert("L").resize((32, 32), Image.Resampling.LANCZOS)
+    pixels = list(img.resize((size, size), Image.Resampling.LANCZOS).getdata())
+    median = sorted(pixels)[len(pixels) // 2]
+    h = 0
+    for i, p in enumerate(pixels):
+        if p > median:
+            h |= (1 << i)
+    return h
 
 
 if __name__ == "__main__":
