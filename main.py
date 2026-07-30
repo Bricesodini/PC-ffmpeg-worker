@@ -800,7 +800,7 @@ async def _sprite_strip_image(
         (
             f"fps=1/{interval:.4f},"
             f"scale={tile_width}:{tile_height}:force_original_aspect_ratio=decrease,"
-            f"pad={tile_width}:{tile_height}:(ow-iw)/2:(oh-ih)/2,"
+            f"pad=ceil(iw/2)*2:ceil(ih/2)*2:(ow-iw)/2:(oh-ih)/2:color=black,"
             f"tile={n}x1"
         ),
         "-frames:v",
@@ -1231,7 +1231,7 @@ async def thumb_grid(
                 "-vf", (
                     f"fps=1/{interval:.4f},"
                     f"scale={tile_width}:{tile_height}:force_original_aspect_ratio=decrease,"
-                    f"pad={tile_width}:{tile_height}:(ow-iw)/2:(oh-ih)/2,"
+                    f"pad=ceil(iw/2)*2:ceil(ih/2)*2:(ow-iw)/2:(oh-ih)/2:color=black,"
                     f"tile={cols}x{rows}"
                 ),
                 "-frames:v", "1",
